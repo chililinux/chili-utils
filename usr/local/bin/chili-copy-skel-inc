@@ -1,0 +1,866 @@
+#!/usr/bin/env bash
+
+set -e
+
+# =============================================================================
+# chili-copy-skel-inc
+#
+# Porte do voidbr-copy-skel-inc (voidlinuxbr/voidbr-utils) para o Chili Linux.
+#
+# Sincroniza /etc/skel com o HOME do usuário atual (ou de outro usuário,
+# usando --user).
+#
+# - por padrão deve ser executado como usuário normal
+# - com --user, deve ser executado como root
+# - arquivos idênticos são ignorados
+# - arquivos diferentes são salvos em backup antes da substituição
+#   (com --only-new, arquivos existentes nunca são alterados)
+# - arquivos novos são copiados
+# - symlinks são comparados pelo destino
+# - arquivos copiados de /etc/skel passam a pertencer ao usuário de destino
+# =============================================================================
+
+skel="/etc/skel"
+target_user=""
+force=0
+quiet=0
+only_new=0
+
+# -----------------------------------------------------------------------------
+# Cores
+# -----------------------------------------------------------------------------
+
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+    reset="$(tput sgr0)"
+    bold="$(tput bold)"
+    dim="$(tput dim)"
+
+    red="$(tput setaf 1)"
+    green="$(tput setaf 2)"
+    yellow="$(tput setaf 3)"
+    blue="$(tput setaf 4)"
+    magenta="$(tput setaf 5)"
+    cyan="$(tput setaf 6)"
+    white="$(tput setaf 7)"
+else
+    reset=""
+    bold=""
+    dim=""
+
+    red=""
+    green=""
+    yellow=""
+    blue=""
+    magenta=""
+    cyan=""
+    white=""
+fi
+
+# -----------------------------------------------------------------------------
+# Contadores
+# -----------------------------------------------------------------------------
+
+count_new=0
+count_updated=0
+count_identical=0
+count_backup=0
+count_dirs=0
+count_kept=0
+count_renamed=0
+count_errors=0
+
+# -----------------------------------------------------------------------------
+# Arquivos renomeados no /etc/skel
+#
+# "nome antigo|nome novo", relativos ao HOME. Antes de sincronizar, o nome
+# antigo que estiver no HOME é renomeado para o novo (mantendo o conteúdo do
+# usuário) ou, se o novo já existir, removido (com backup). Evita, por exemplo,
+# dois autostarts do Plank subindo juntos.
+# -----------------------------------------------------------------------------
+
+renamed=(
+    ".config/autostart/Plank Dock.desktop|.config/autostart/plank.desktop"
+)
+
+# -----------------------------------------------------------------------------
+# Atalhos do instalador
+#
+# O live do Chili traz o atalho do instalador em /etc/skel.
+# Fora do live (sistema já instalado) ele não é copiado, e o que estiver no
+# HOME é removido: o pacman recoloca o arquivo no /etc/skel a cada atualização
+# do pacote que o traz, e a cópia do skel o traria de volta para a área de
+# trabalho.
+# -----------------------------------------------------------------------------
+
+installer_links=(
+    "Área de trabalho/chili-install.desktop"
+    "Desktop/chili-install.desktop"
+)
+
+# -----------------------------------------------------------------------------
+# Usage
+# -----------------------------------------------------------------------------
+
+usage() {
+    cat <<EOF
+
+${bold}${cyan}chili-copy-skel-inc${reset}
+
+${white}Uso:${reset}
+  ${green}$(basename "$0")${reset} ${dim}[OPÇÕES]${reset}
+
+${white}Descrição:${reset}
+  Sincroniza o conteúdo de:
+
+    ${cyan}$skel${reset}
+
+  com o HOME do usuário atual (ou de outro usuário, com ${green}--user${reset}).
+
+  Somente arquivos novos ou diferentes serão copiados.
+
+  Arquivos existentes que forem diferentes serão preservados
+  antes da substituição em:
+
+    ${magenta}<HOME>/.chili-skel-backup-AAAAMMDD-HHMMSS/${reset}
+
+${white}Comportamento:${reset}
+
+  ${green}=${reset}  Idêntico      → ignorado
+  ${cyan}+${reset}  Novo          → copiado
+  ${yellow}↻${reset}  Diferente     → backup + atualização
+  ${magenta}↳${reset}  Backup        → original preservado
+  ${red}!${reset}  Conflito      → nenhuma alteração
+  ${blue}~${reset}  Mantido       → diferente, preservado (--only-new)
+  ${blue}»${reset}  Renomeado     → nome antigo do skel passa para o novo
+
+${yellow}${bold}ATENÇÃO:${reset}
+  Arquivos diferentes existentes no HOME serão ${red}${bold}SUBSTITUÍDOS${reset}
+  somente depois da criação do backup.
+
+  Sem ${green}--user${reset}, este programa deve ser executado como
+  ${green}usuário normal${reset}. Não utilize sudo.
+
+  Com ${green}--user${reset}, este programa deve ser executado como
+  ${green}root${reset} (sudo).
+
+${white}Opções:${reset}
+  ${green}--user USUARIO${reset}   Sincroniza com o HOME do USUARIO informado.
+                    ${dim}Requer que o script seja executado como root.${reset}
+  ${green}--only-new${reset}       Copia somente arquivos que não existem no HOME.
+                    ${dim}Arquivos existentes nunca são alterados.${reset}
+  ${green}--force${reset}          Não pede confirmação antes de sincronizar.
+  ${green}-q, --quiet${reset}      Não exibe nada, exceto erros. Implica --force.
+  ${green}-h, --help${reset}       Exibe esta ajuda.
+
+${white}Exemplos:${reset}
+  ${green}$(basename "$0")${reset}
+  ${green}sudo $(basename "$0") --user joao${reset}
+  ${green}$(basename "$0") --force${reset}
+  ${green}$(basename "$0") --quiet${reset}
+  ${green}sudo $(basename "$0") --user joao --only-new --quiet${reset}
+
+EOF
+}
+
+# -----------------------------------------------------------------------------
+# Argumentos
+# -----------------------------------------------------------------------------
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --user)
+                if [[ -z "${2:-}" ]]; then
+                    printf '%s✗ ERRO:%s --user requer um nome de usuário.\n' \
+                        "${red}${bold}" "$reset" >&2
+                    exit 1
+                fi
+                target_user="$2"
+                shift 2
+                ;;
+
+            --force)
+                force=1
+                shift
+                ;;
+
+            --only-new)
+                only_new=1
+                shift
+                ;;
+
+            -q|--quiet)
+                quiet=1
+                shift
+                ;;
+
+            -h|--help)
+                usage
+                exit 0
+                ;;
+
+            *)
+                printf '%s✗ ERRO:%s opção inválida: %s\n' \
+                    "${red}${bold}" "$reset" "$1" >&2
+                usage
+                exit 1
+                ;;
+        esac
+    done
+}
+
+# -----------------------------------------------------------------------------
+# Resolução de destino
+# -----------------------------------------------------------------------------
+
+resolve_dest() {
+    if [[ -n "$target_user" ]]; then
+        if ! id "$target_user" >/dev/null 2>&1; then
+            printf '%s✗ ERRO:%s usuário não encontrado: %s\n' \
+                "${red}${bold}" "$reset" "$target_user" >&2
+            exit 1
+        fi
+
+        dest="$(getent passwd "$target_user" | cut -d: -f6)"
+        target_uid="$(id -u "$target_user")"
+        target_gid="$(id -g "$target_user")"
+
+        if [[ -z "$dest" ]]; then
+            printf '%s✗ ERRO:%s não foi possível determinar o HOME de %s\n' \
+                "${red}${bold}" "$reset" "$target_user" >&2
+            exit 1
+        fi
+    else
+        dest="${HOME:?HOME não definido}"
+    fi
+
+    backup="$dest/.chili-skel-backup-$(date +%Y%m%d-%H%M%S)"
+}
+
+# -----------------------------------------------------------------------------
+# Validação
+# -----------------------------------------------------------------------------
+
+validate() {
+    if [[ -n "$target_user" ]]; then
+        if (( EUID != 0 )); then
+            printf '%s✗ ERRO:%s --user requer que o script seja executado como root.\n' \
+                "${red}${bold}" "$reset" >&2
+            printf 'Execute com: %ssudo %s --user %s%s\n' \
+                "$green" "$(basename "$0")" "$target_user" "$reset" >&2
+            exit 1
+        fi
+    else
+        if (( EUID == 0 )); then
+            printf '%s✗ ERRO:%s este programa não pode ser executado como root.\n' \
+                "${red}${bold}" "$reset" >&2
+            printf 'Execute como usuário normal: %s%s%s\n' \
+                "$green" "$(basename "$0")" "$reset" >&2
+            printf 'Ou use %s%s --user USUARIO%s para sincronizar com outro usuário.\n' \
+                "$green" "$(basename "$0")" "$reset" >&2
+            exit 1
+        fi
+    fi
+
+    if [[ ! -d "$skel" ]]; then
+        printf '%s✗ ERRO:%s diretório não encontrado: %s\n' \
+            "${red}${bold}" "$reset" "$skel" >&2
+        exit 1
+    fi
+
+    if [[ ! -d "$dest" ]]; then
+        printf '%s✗ ERRO:%s HOME não encontrado: %s\n' \
+            "${red}${bold}" "$reset" "$dest" >&2
+        exit 1
+    fi
+
+    if [[ "$dest" == "/" ]]; then
+        printf '%s✗ ERRO:%s HOME inválido: /\n' \
+            "${red}${bold}" "$reset" >&2
+        exit 1
+    fi
+
+    if [[ ! -w "$dest" ]]; then
+        printf '%s✗ ERRO:%s HOME sem permissão de escrita: %s\n' \
+            "${red}${bold}" "$reset" "$dest" >&2
+        exit 1
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Confirmação
+# -----------------------------------------------------------------------------
+
+confirm() {
+    local answer
+
+    if (( force == 1 )); then
+        return 0
+    fi
+
+    echo
+    printf '%s\n' \
+        "${yellow}${bold}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${reset}"
+
+    printf '%s\n' \
+        "${yellow}${bold}  ⚠  SINCRONIZAÇÃO DO /etc/skel${reset}"
+
+    printf '%s\n' \
+        "${yellow}${bold}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${reset}"
+
+    echo
+
+    if [[ -n "$target_user" ]]; then
+        printf '  %sExecutando como:%s %s\n' \
+            "$white" "$reset" "${green}$(id -un)${reset}"
+
+        printf '  %sUsuário alvo   :%s %s\n' \
+            "$white" "$reset" "${green}$target_user${reset}"
+    else
+        printf '  %sUsuário :%s %s\n' \
+            "$white" "$reset" "${green}$(id -un)${reset}"
+    fi
+
+    printf '  %sOrigem  :%s %s\n' \
+        "$white" "$reset" "${cyan}$skel${reset}"
+
+    printf '  %sDestino :%s %s\n' \
+        "$white" "$reset" "${cyan}$dest${reset}"
+
+    printf '  %sBackup  :%s %s\n' \
+        "$white" "$reset" "${magenta}$backup${reset}"
+
+    echo
+
+    if (( only_new == 1 )); then
+        printf '  Somente arquivos %snovos%s serão copiados.\n' \
+            "$cyan" "$reset"
+
+        printf '  Arquivos existentes %snão serão alterados%s.\n' \
+            "$blue" "$reset"
+    else
+        printf '  Somente arquivos %snovos%s ou %sdiferentes%s serão copiados.\n' \
+            "$cyan" "$reset" "$yellow" "$reset"
+
+        printf '  Arquivos diferentes serão %spreservados em backup%s.\n' \
+            "$magenta" "$reset"
+    fi
+
+    echo
+
+    printf '%sDeseja continuar? %s[s/N]%s: ' \
+        "$bold" "$yellow" "$reset"
+
+    read -r answer
+
+    case "$answer" in
+        s|S|sim|Sim|SIM)
+            ;;
+        *)
+            echo
+            printf '%s●%s Operação cancelada.\n\n' \
+                "$yellow" "$reset"
+            exit 0
+            ;;
+    esac
+}
+
+# -----------------------------------------------------------------------------
+# Copiar /etc/skel -> HOME
+#
+# IMPORTANTE:
+# Não preserva ownership de /etc/skel.
+# Sem --user, o arquivo passa a pertencer ao usuário que executa o programa.
+# Com --user, o arquivo é ajustado para pertencer ao usuário alvo.
+# -----------------------------------------------------------------------------
+
+copy_to_home() {
+    local src="$1"
+    local dst="$2"
+
+    mkdir -p "$(dirname "$dst")"
+
+    cp -a --no-preserve=ownership "$src" "$dst"
+
+    if [[ -n "$target_user" ]]; then
+        chown -h "$target_uid:$target_gid" "$dst"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Backup
+#
+# Aqui preservamos os atributos porque o arquivo original já pertence
+# ao usuário de destino.
+# -----------------------------------------------------------------------------
+
+backup_item() {
+    local src="$1"
+    local rel="$2"
+    local backup_dest="$backup/$rel"
+
+    mkdir -p "$(dirname "$backup_dest")"
+
+    cp -pa "$src" "$backup_dest"
+
+    if [[ -n "$target_user" ]]; then
+        chown -R "$target_uid:$target_gid" "$backup_dest"
+    fi
+
+    ((count_backup++)) || true
+
+    printf '  %s↳%s %-12s %s\n' \
+        "$magenta" "$reset" \
+        "backup" "$rel"
+}
+
+# -----------------------------------------------------------------------------
+# Arquivo normal
+# -----------------------------------------------------------------------------
+
+process_file() {
+    local src="$1"
+    local rel="$2"
+    local dst="$dest/$rel"
+
+    # -------------------------------------------------------------------------
+    # Novo
+    # -------------------------------------------------------------------------
+
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+
+        copy_to_home "$src" "$dst"
+
+        ((count_new++)) || true
+
+        printf '  %s+%s %-12s %s\n' \
+            "$cyan" "$reset" \
+            "novo" "$rel"
+
+        return
+    fi
+
+    # -------------------------------------------------------------------------
+    # Arquivo existente
+    # -------------------------------------------------------------------------
+
+    if [[ -f "$dst" && ! -L "$dst" ]]; then
+
+        if cmp -s "$src" "$dst"; then
+
+            ((count_identical++)) || true
+
+            printf '  %s=%s %-12s %s%s%s\n' \
+                "$green" "$reset" \
+                "idêntico" "$dim" "$rel" "$reset"
+
+            return
+        fi
+
+        if (( only_new == 1 )); then
+
+            ((count_kept++)) || true
+
+            printf '  %s~%s %-12s %s%s%s\n' \
+                "$blue" "$reset" \
+                "mantido" "$dim" "$rel" "$reset"
+
+            return
+        fi
+
+        backup_item "$dst" "$rel"
+
+        copy_to_home "$src" "$dst"
+
+        ((count_updated++)) || true
+
+        printf '  %s↻%s %-12s %s\n' \
+            "$yellow" "$reset" \
+            "atualizado" "$rel"
+
+        return
+    fi
+
+    # -------------------------------------------------------------------------
+    # Conflito
+    # -------------------------------------------------------------------------
+
+    printf '  %s!%s %-12s %s\n' \
+        "$red" "$reset" \
+        "conflito" "$rel"
+
+    printf '    %sArquivo no HOME possui tipo diferente.%s\n' \
+        "$dim" "$reset"
+
+    ((count_errors++)) || true
+}
+
+# -----------------------------------------------------------------------------
+# Symlink
+# -----------------------------------------------------------------------------
+
+process_link() {
+    local src="$1"
+    local rel="$2"
+    local dst="$dest/$rel"
+
+    local src_link
+    local dst_link
+
+    src_link="$(readlink "$src")"
+
+    # -------------------------------------------------------------------------
+    # Novo
+    # -------------------------------------------------------------------------
+
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+
+        copy_to_home "$src" "$dst"
+
+        ((count_new++)) || true
+
+        printf '  %s+%s %-12s %s %s→ %s%s\n' \
+            "$cyan" "$reset" \
+            "novo" "$rel" \
+            "$dim" "$src_link" "$reset"
+
+        return
+    fi
+
+    # -------------------------------------------------------------------------
+    # Symlink existente
+    # -------------------------------------------------------------------------
+
+    if [[ -L "$dst" ]]; then
+
+        dst_link="$(readlink "$dst")"
+
+        if [[ "$src_link" == "$dst_link" ]]; then
+
+            ((count_identical++)) || true
+
+            printf '  %s=%s %-12s %s%s%s\n' \
+                "$green" "$reset" \
+                "idêntico" "$dim" "$rel" "$reset"
+
+            return
+        fi
+
+        if (( only_new == 1 )); then
+
+            ((count_kept++)) || true
+
+            printf '  %s~%s %-12s %s%s%s\n' \
+                "$blue" "$reset" \
+                "mantido" "$dim" "$rel" "$reset"
+
+            return
+        fi
+
+        backup_item "$dst" "$rel"
+
+        rm -f "$dst"
+
+        copy_to_home "$src" "$dst"
+
+        ((count_updated++)) || true
+
+        printf '  %s↻%s %-12s %s %s→ %s%s\n' \
+            "$yellow" "$reset" \
+            "atualizado" "$rel" \
+            "$dim" "$src_link" "$reset"
+
+        return
+    fi
+
+    # -------------------------------------------------------------------------
+    # Conflito
+    # -------------------------------------------------------------------------
+
+    printf '  %s!%s %-12s %s\n' \
+        "$red" "$reset" \
+        "conflito" "$rel"
+
+    printf '    %sSymlink no /etc/skel encontra outro tipo no HOME.%s\n' \
+        "$dim" "$reset"
+
+    ((count_errors++)) || true
+}
+
+# -----------------------------------------------------------------------------
+# Diretório
+# -----------------------------------------------------------------------------
+
+process_dir() {
+    local src="$1"
+    local rel="$2"
+    local dst="$dest/$rel"
+
+    # Já existe
+    if [[ -d "$dst" && ! -L "$dst" ]]; then
+        return
+    fi
+
+    # Novo
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+
+        mkdir -p "$dst"
+
+        if [[ -n "$target_user" ]]; then
+            chown "$target_uid:$target_gid" "$dst"
+        fi
+
+        ((count_dirs++)) || true
+
+        return
+    fi
+
+    # Conflito
+    printf '  %s!%s %-12s %s/\n' \
+        "$red" "$reset" \
+        "conflito" "$rel"
+
+    printf '    %sEra esperado um diretório.%s\n' \
+        "$dim" "$reset"
+
+    ((count_errors++)) || true
+}
+
+# -----------------------------------------------------------------------------
+# Renomeados (ver array "renamed")
+# -----------------------------------------------------------------------------
+
+migrate_renamed() {
+    local item
+    local old_rel
+    local new_rel
+    local old_dst
+    local new_dst
+
+    for item in "${renamed[@]}"; do
+        old_rel="${item%%|*}"
+        new_rel="${item#*|}"
+        old_dst="$dest/$old_rel"
+        new_dst="$dest/$new_rel"
+
+        # só migra arquivo comum, e só se o skel já trouxer o nome novo
+        [[ -f "$old_dst" && ! -L "$old_dst" ]] || continue
+        [[ -e "$skel/$new_rel" ]] || continue
+
+        if [[ -e "$new_dst" || -L "$new_dst" ]]; then
+            backup_item "$old_dst" "$old_rel"
+            rm -f "$old_dst"
+
+            printf '  %s-%s %-12s %s\n' \
+                "$magenta" "$reset" \
+                "removido" "$old_rel"
+        else
+            mkdir -p "$(dirname "$new_dst")"
+            mv "$old_dst" "$new_dst"
+
+            printf '  %s»%s %-12s %s %s→ %s%s\n' \
+                "$blue" "$reset" \
+                "renomeado" "$old_rel" \
+                "$dim" "$new_rel" "$reset"
+        fi
+
+        ((count_renamed++)) || true
+    done
+}
+
+# -----------------------------------------------------------------------------
+# Atalhos do instalador (ver array "installer_links")
+# -----------------------------------------------------------------------------
+
+is_live() {
+    # Chili/Arch (archiso), Manjaro (miso) e dracut
+    [[ -d /run/archiso/bootmnt || -d /run/miso/bootmnt || -d /run/initramfs/live ]]
+}
+
+is_installer_link() {
+    local rel="$1"
+    local item
+
+    for item in "${installer_links[@]}"; do
+        [[ "$rel" == "$item" ]] && return 0
+    done
+    return 1
+}
+
+remove_installer_links() {
+    local rel
+
+    is_live && return 0
+
+    for rel in "${installer_links[@]}"; do
+        [[ -e "$dest/$rel" || -L "$dest/$rel" ]] || continue
+        rm -f "$dest/$rel"
+
+        printf '  %s-%s %-12s %s\n' \
+            "$magenta" "$reset" \
+            "removido" "$rel"
+    done
+}
+
+# -----------------------------------------------------------------------------
+# Sincronização
+# -----------------------------------------------------------------------------
+
+sync_skel() {
+    local src
+    local rel
+
+    echo
+
+    printf '%s◆%s %sAnalisando /etc/skel...%s\n' \
+        "$cyan" "$reset" "$bold" "$reset"
+
+    echo
+
+    migrate_renamed
+    remove_installer_links
+
+    while IFS= read -r -d '' src; do
+
+        rel="${src#"$skel"/}"
+
+        # fora do live, o atalho do instalador não vai para o HOME
+        if ! is_live && is_installer_link "$rel"; then
+            continue
+        fi
+
+        if [[ -L "$src" ]]; then
+            process_link "$src" "$rel"
+
+        elif [[ -d "$src" ]]; then
+            process_dir "$src" "$rel"
+
+        elif [[ -f "$src" ]]; then
+            process_file "$src" "$rel"
+        fi
+
+    done < <(find "$skel" -mindepth 1 -print0)
+}
+
+# -----------------------------------------------------------------------------
+# Resumo
+# -----------------------------------------------------------------------------
+
+summary() {
+    echo
+
+    printf '%s%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' \
+        "$green" "$bold" "$reset"
+
+    printf '%s✓ Sincronização concluída.%s\n' \
+        "${green}${bold}" "$reset"
+
+    printf '%s%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' \
+        "$green" "$bold" "$reset"
+
+    echo
+
+    printf '  %s=%s Idênticos   : %d\n' \
+        "$green" "$reset" "$count_identical"
+
+    printf '  %s+%s Novos       : %d\n' \
+        "$cyan" "$reset" "$count_new"
+
+    printf '  %s↻%s Atualizados : %d\n' \
+        "$yellow" "$reset" "$count_updated"
+
+    printf '  %s↳%s Backups     : %d\n' \
+        "$magenta" "$reset" "$count_backup"
+
+    if (( count_kept > 0 )); then
+        printf '  %s~%s Mantidos    : %d\n' \
+            "$blue" "$reset" "$count_kept"
+    fi
+
+    if (( count_renamed > 0 )); then
+        printf '  %s»%s Renomeados  : %d\n' \
+            "$blue" "$reset" "$count_renamed"
+    fi
+
+    if (( count_dirs > 0 )); then
+        printf '  %s+%s Diretórios  : %d\n' \
+            "$blue" "$reset" "$count_dirs"
+    fi
+
+    if (( count_errors > 0 )); then
+        printf '  %s!%s Conflitos   : %d\n' \
+            "$red" "$reset" "$count_errors"
+    fi
+
+    if (( count_backup > 0 )); then
+        echo
+
+        printf '%sBackup:%s\n' \
+            "$white" "$reset"
+
+        printf '  %s%s%s\n' \
+            "$magenta" "$backup" "$reset"
+    fi
+
+    echo
+}
+
+# -----------------------------------------------------------------------------
+# Ajusta dono do diretório de backup como um todo (somente com --user)
+#
+# backup_item() só ajusta o dono do item copiado para dentro do backup,
+# não das pastas intermediárias criadas por "mkdir -p" (essas continuam
+# pertencendo a quem executou o script, ou seja, root). Este passo
+# corrige o diretório de backup inteiro, de uma vez, no final.
+# -----------------------------------------------------------------------------
+
+fix_backup_ownership() {
+    if [[ ! -d "$backup" ]]; then
+        return 0
+    fi
+
+    if ! chown -R "$target_uid:$target_gid" "$backup"; then
+        printf '%s✗ ERRO:%s falha ao ajustar dono do backup: %s\n' \
+            "${red}${bold}" "$reset" "$backup" >&2
+        printf 'Corrija manualmente: %ssudo chown -R %s:%s %s%s\n' \
+            "$green" "$target_uid" "$target_gid" "$backup" "$reset" >&2
+        exit 1
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+
+parse_args "$@"
+
+# -----------------------------------------------------------------------------
+# Modo silencioso
+#
+# Suprime toda a saída normal (stdout). Mensagens de erro continuam
+# visíveis, pois são escritas em stderr. --quiet implica --force,
+# já que não há como exibir a pergunta de confirmação.
+# -----------------------------------------------------------------------------
+
+if (( quiet == 1 )); then
+    force=1
+    exec 1>/dev/null
+fi
+
+resolve_dest
+validate
+confirm
+sync_skel
+
+if [[ -n "$target_user" ]]; then
+    fix_backup_ownership
+fi
+
+summary
+
+if (( count_errors > 0 )); then
+    exit 1
+fi
+
+exit 0
+
