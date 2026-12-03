@@ -5,7 +5,7 @@
 #  chili-manager-bootloader
 #  Created: 2025/10/02 - 01:55
 #  Altered: 2025/10/02 - 01:55
-#  Updated: qui 03 dez 2026 03:36:21 -04
+#  Updated: qui 03 dez 2026 03:40:20 -04
 #
 #  Copyright (c) 2019-2025, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -1512,6 +1512,32 @@ esp_preview() {
 	echo "$p|$mp"
 }
 
+# Lista as partições FAT do disco e devolve a escolhida em stdout (status 1 = Voltar/nenhuma)
+# A que seria detectada automaticamente vem marcada e já selecionada.
+dialog_select_esp() {
+	local disk="$1" p mp size auto="" pv marca
+	local -a items=()
+
+	pv=$(esp_preview "$disk") && auto="${pv%%|*}"
+	for p in $(lsblk -lnp -o NAME,TYPE "$disk" 2>/dev/null | awk '$2=="part"{print $1}'); do
+		is_valid_efi_fs "$p" || continue
+		size=$(lsblk -dno SIZE "$p" 2>/dev/null | tr -d '[:space:]')
+		mp=$(findmnt -nro TARGET --source "$p" 2>/dev/null | head -n1)
+		marca=""
+		[[ "$p" == "$auto" ]] && marca="<- detectada"
+		items+=("$p" "$(printf '%7s  %-26s %s' "$size" "${mp:-(não montada)}" "$marca")")
+	done
+	((${#items[@]})) || return 1
+
+	dlg --stdout \
+		--default-item "${auto:-${items[0]}}" \
+		--title "PARTIÇÃO EFI" \
+		--ok-label "Selecionar" \
+		--cancel-label "Voltar" \
+		--menu "Partições FAT de ${disk}:" 16 78 6 \
+		"${items[@]}"
+}
+
 # Primeira partição FAT do disco (sem olhar o --efi_part)
 disk_fat_part() {
 	local disk="$1" p
@@ -2062,7 +2088,7 @@ dialog_form() {
 		mapfile -t vals < <(
 			dlg --stdout --title "ENTRADA DE BOOT" \
 				--ok-label "Continuar" --cancel-label "Sair" \
-				--form "\n${BOLD}${WHITE}Deixe o ${YELLOW}Disco${WHITE} vazio para escolher numa lista.\nDeixe a ${YELLOW}${lbl_part}${WHITE} vazia para detectar automaticamente.${RESET}\n" $((n + 12)) "$fw" "$n" \
+				--form "\n${BOLD}${WHITE}Deixe o ${YELLOW}Disco${WHITE} vazio para escolher numa lista.\nDeixe a ${YELLOW}${lbl_part}${WHITE} vazia para escolher numa lista.${RESET}\n" $((n + 12)) "$fw" "$n" \
 				"${fields[@]}"
 			echo "rc=$?"
 		)
@@ -2143,6 +2169,12 @@ dialog_form() {
 
 		if [[ -n "$efi" ]] && { [[ ! -b "$efi" ]] || ! is_valid_efi_fs "$efi"; }; then
 			dialog_msg "$lbl_part" "'$efi' não é uma partição válida (precisa ser FAT32)."
+			continue
+		fi
+		# Partição vazia: escolhe numa lista das partições FAT do disco
+		# (sem nenhuma no disco, segue vazia e o ajuste abaixo decide o que dá para instalar)
+		if [[ -z "$efi" ]] && disk_fat_part "$disk" >/dev/null; then
+			efi=$(dialog_select_esp "$disk") || efi=""
 			continue
 		fi
 
@@ -2424,7 +2456,13 @@ main() {
 		DESTINO="local"
 		ROOT_PART=$(get_root_part "$DISK")
 		IS_ROOT_DISK=true
-		if ! detect_root_esp; then
+		if $IS_EFI_PART_USER; then
+			# ESP escolhida/informada: no disco do sistema ela precisa estar montada
+			MNT_TMP=$(findmnt -nro TARGET --source "$EFI_PART" 2>/dev/null | head -n1)
+			if [[ -z "$MNT_TMP" ]]; then
+				die "A partição EFI $EFI_PART não está montada. Monte-a (ex: em /boot/efi) e rode de novo."
+			fi
+		elif ! detect_root_esp; then
 			# Existe partição FAT no disco, mas não montada: pede para montar
 			if need_fat && disk_fat_part "$DISK" >/dev/null; then
 				die "Partição FAT/ESP do disco raiz não está montada (procurei em /boot/efi, /efi e /boot). Monte-a e rode de novo."
