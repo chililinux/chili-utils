@@ -5,7 +5,7 @@
 #  chili-manager-bootloader
 #  Created: 2025/10/02 - 01:55
 #  Altered: 2025/10/02 - 01:55
-#  Updated: qui 03 dez 2026 03:32:01 -04
+#  Updated: qui 03 dez 2026 03:36:21 -04
 #
 #  Copyright (c) 2019-2025, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -2092,7 +2092,23 @@ dialog_form() {
 		modo_digitado=$(trim "${vals[i],,}")
 		mode=$(parse_mode "$modo_digitado")
 
-		# Disco trocado: o destino é detectado de novo para o disco novo
+		# Disco vazio: busca os discos e volta ao formulário com o escolhido
+		# (o destino é detectado de novo para o disco escolhido)
+		if [[ -z "$disk" ]]; then
+			disk=$(dialog_select_disk) || disk=""
+			if [[ -n "$disk" && "$disk" != "$prev_disk" ]]; then
+				prev_disk="$disk"
+				dest=""
+			fi
+			continue
+		fi
+
+		if [[ ! -b "$disk" ]] || ! is_disk "$disk"; then
+			dialog_msg "Disco" "'$disk' não é um disco válido.\nUse o disco inteiro (ex: /dev/sda, /dev/nvme0n1)."
+			continue
+		fi
+
+		# Disco trocado (digitado): o destino é detectado de novo para o disco novo
 		if [[ "$disk" != "$prev_disk" ]]; then
 			prev_disk="$disk"
 			dest=""
@@ -2125,16 +2141,6 @@ dialog_form() {
 			continue
 		fi
 
-		# Disco vazio: busca os discos e volta ao formulário com o escolhido
-		if [[ -z "$disk" ]]; then
-			disk=$(dialog_select_disk) || disk=""
-			continue
-		fi
-
-		if [[ ! -b "$disk" ]] || ! is_disk "$disk"; then
-			dialog_msg "Disco" "'$disk' não é um disco válido.\nUse o disco inteiro (ex: /dev/sda, /dev/nvme0n1)."
-			continue
-		fi
 		if [[ -n "$efi" ]] && { [[ ! -b "$efi" ]] || ! is_valid_efi_fs "$efi"; }; then
 			dialog_msg "$lbl_part" "'$efi' não é uma partição válida (precisa ser FAT32)."
 			continue
