@@ -5,7 +5,7 @@
 #  chili-manager-bootloader
 #  Created: 2025/10/02 - 01:55
 #  Altered: 2025/10/02 - 01:55
-#  Updated: qua 14 out 2026 11:43:56 -04
+#  Updated: qui 03 dez 2026 03:25:18 -04
 #
 #  Copyright (c) 2019-2025, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -46,23 +46,27 @@ shopt -s extglob
 
 #system
 declare APP="${0##*/}"
-declare _VERSION_="1.10.14-20261014"
-declare APPDESC="$APP - Wraper for efibootmgr, grub-install e limine"
+declare _VERSION_="1.12.03-20261203"
+declare APPDESC="$APP - Wrapper for efibootmgr, grub-install e limine"
 declare distro="$(uname -n)"
 declare DEPENDENCIES=(tput efibootmgr grub-install lsblk sgdisk)
 
 MostraErro() { echo "erro: ${red}$1${reset} => comando: ${cyan}'$2'${reset} => result=${yellow}$3${reset}"; }
 trap 'MostraErro "${APP}[${FUNCNAME[0]}][$LINENO]" "$BASH_COMMAND" "$?"; exit 1' ERR
 cleanup() {
-	if ! $IS_ROOT_DISK; then
-		if mount | grep -q "$MNT_TMP"; then
-			msg "Desmontando a partição EFI..."
-			run_cmd "umount -R $MNT_TMP" 2>/dev/null || true
-		fi
+	local i
+	# ESP: só se foi este script que montou (pode ser a do instalador em /mnt/boot/efi)
+	if [[ "$MNT_TMP_MOUNTED" == true ]] && mountpoint -q "$MNT_TMP" 2>/dev/null; then
+		umount -R "$MNT_TMP" 2>/dev/null || true
+		rmdir "$MNT_TMP" 2>/dev/null || true
 	fi
-	if [[ -n "$MNT_ROOT" ]] && mount | grep -q " $MNT_ROOT "; then
-		umount -R "$MNT_ROOT" 2>/dev/null || true
-		rmdir "$MNT_ROOT" 2>/dev/null || true
+	# Montagens do sistema alvo feitas por este script, na ordem inversa
+	for ((i = ${#TARGET_MOUNTS[@]} - 1; i >= 0; i--)); do
+		umount -R "${TARGET_MOUNTS[i]}" 2>/dev/null || umount -l "${TARGET_MOUNTS[i]}" 2>/dev/null || true
+	done
+	TARGET_MOUNTS=()
+	if [[ "$TARGET_ROOT_CREATED" == true ]]; then
+		rmdir "$TARGET_ROOT" 2>/dev/null || true
 	fi
 	# Desfaz o mapeamento das partições da LV, senão ela fica "em uso"
 	# (trava lvremove/migração no Proxmox)
@@ -235,6 +239,12 @@ ask_yes_no() {
 	local padrao="${3:-s}"
 	local resp rc
 
+	# Dry-run não grava nada: segue como "sim" para mostrar todos os comandos
+	if [[ $DRYRUN -eq 1 ]]; then
+		log_warn "${pergunta} ${yellow}(dry-run: sim)"
+		return 0
+	fi
+
 	if $USE_DIALOG; then
 		local -a opt_no=()
 		[[ "$padrao" == "n" ]] && opt_no=(--defaultno)
@@ -267,7 +277,7 @@ log_warn() { echo -e "${WARN} ${*}${reset}"; }
 die() {
 	# No modo dialog, mostra o erro numa caixa antes de sair
 	if $DIALOG_UI; then
-		dlg --title "ERRO" --ok-label "OK" --msgbox "\n${BOLD}${RED}$*${RESET}" 10 70
+		dlg --title "ERRO" --ok-label "OK" --msgbox "\n${BOLD}${RED}$*${RESET}" 0 0
 		clear
 	fi
 	echo -e "${CROSS} ${red}${*}${reset}"
@@ -298,7 +308,19 @@ BOOTLOADER="grub"                              # --bootloader: padrão das duas 
 BOOT_UEFI=""                                   # bootloader da parte UEFI (grub | limine | nenhum)
 BOOT_BIOS=""                                   # bootloader da parte BIOS (grub | limine | nenhum)
 MODE=""                                        # uefi | bios (vazio = detecta pelo modo em que o sistema iniciou)
-MNT_ROOT=""                                    # montagem da raiz do disco alternativo (GRUB BIOS)
+DESTINO=""                                     # local | pc | portatil (vazio = detecta)
+TARGET_ROOT=""                                 # raiz do sistema alvo (disco alternativo)
+TARGET_ROOT_CREATED=false                      # true se o diretório da raiz foi criado aqui
+TARGET_BOOTDIR=""                              # /boot do sistema alvo
+ROOT_SUBVOL=""                                 # subvolume btrfs da raiz do alvo (ex: @)
+ROOT_DIR_EXISTING=""                           # raiz do alvo já montada (ex: /mnt pelo instalador)
+declare -a TARGET_MOUNTS=()                    # montagens do alvo feitas por este script
+declare -a ROOT_DIAG=()                        # diagnóstico da busca da raiz
+CHROOT_BOUND=false                             # /dev /proc /sys /run já ligados no alvo
+CHROOT_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+MODE_USER=false                                # true se --mode foi informado
+BOOT_UEFI_USER=false                           # true se --uefi-bootloader foi informado
+DRYRUN=0                                       # --dry-run: só mostra os comandos
 MNT_TMP_MOUNTED=false                          # true se a ESP foi montada por este script
 SKIP_BIOS=false                                # true se faltar o necessário para a parte BIOS (modo UEFI)
 BIOS_SOFT=false                                # true no modo UEFI: falha no BIOS só avisa (UEFI já feito)
@@ -427,21 +449,19 @@ get_system_disk() {
 	lsblk -slpno NAME,TYPE "$root_part" 2>/dev/null | awk '$2=="disk"{print $1; exit}'
 }
 
-# Detecta se o disco passado contém a raiz montada
+# Detecta se o disco passado contém a raiz montada. Sobe a árvore a partir da
+# origem do / (partição, LVM, LUKS...), então funciona com /dev/mapper/... também.
 is_root_disk() {
 	local disk="$1"
-	local root_part root_disk
+	local root_part n
 
-	# Pega a partição raiz
 	root_part="$(get_root_part "$disk")"
-
-	# Extrai o disco base (remove o sufixo da partição)
-	if [[ "$root_part" =~ ^(/dev/(sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|loop[0-9]+))p?[0-9]+$ ]]; then
-		root_disk="${BASH_REMATCH[1]}"
-	else
-		root_disk="$root_part" # já é disco
-	fi
-	[[ "$disk" == "$root_disk" ]]
+	[[ -b "$root_part" && -b "$disk" ]] || return 1
+	while IFS= read -r n; do
+		[[ -n "$n" ]] || continue
+		[[ "$n" == "$disk" || "$(readlink -f "$n")" == "$(readlink -f "$disk")" ]] && return 0
+	done < <(lsblk -nlpso NAME "$root_part" 2>/dev/null)
+	return 1
 }
 
 get_root_part() {
@@ -475,9 +495,12 @@ is_disk() {
 	fi
 }
 
+# Tipo de FS sem depender do udev (live/chroot): cai para o blkid -p
 detect_fs_type() {
-	local part="$1"
-	lsblk -no FSTYPE "$part"
+	local part="$1" t
+	t=$(lsblk -dno FSTYPE "$part" 2>/dev/null | tr -d '[:space:]')
+	[[ -z "$t" ]] && t=$(blkid -p -o value -s TYPE "$part" 2>/dev/null)
+	echo "${t,,}"
 }
 
 is_valid_fs() {
@@ -580,37 +603,6 @@ map_dm_partitions() {
 	return 1
 }
 
-detect_parts() {
-	local disk="$1"
-
-	if [[ -n "$ROOT_PART" ]] && ! is_valid_fs "$ROOT_PART"; then
-		die "$ROOT_PART não é uma partição válida"
-	fi
-
-	if [[ -n "$EFI_PART" ]] && ! is_valid_efi_fs "$EFI_PART"; then
-		die "$EFI_PART não é uma ESP válida (precisa ser FAT32)"
-	fi
-
-	if [[ -z "$ROOT_PART" || -z "$EFI_PART" ]]; then
-		# -p: caminho completo (partição de LV fica em /dev/mapper/..., não em /dev/<nome>)
-		for p in $(lsblk -lnp -o NAME,TYPE "$disk" 2>/dev/null | awk '$2=="part"{print $1}'); do
-			local fstype
-			fstype=$(detect_fs_type "$p")
-			if [[ "$fstype" =~ ^(ext4|btrfs|xfs)$ ]]; then
-				[[ -z "$ROOT_PART" ]] && ROOT_PART="$p"
-			elif [[ "$fstype" =~ ^(vfat|fat32)$ ]]; then
-				[[ -z "$EFI_PART" ]] && EFI_PART="$p"
-			fi
-		done
-	fi
-	[[ -z "$ROOT_PART" ]] && die "Não foi possível detectar partição ROOT em $disk"
-	if [[ -z "$EFI_PART" ]]; then
-		# no modo BIOS a partição FAT só é necessária para o Limine (verificado depois)
-		log_warn "Não foi detectada partição FAT em $disk"
-	fi
-	return 0
-}
-
 # Disco raiz: localiza a ESP montada em /boot/efi, /efi ou /boot
 detect_root_esp() {
 	local mp src
@@ -627,15 +619,373 @@ detect_root_esp() {
 	return 1
 }
 
+# ===================================================================
+# Destino: local | pc | portatil
+# ===================================================================
+#   local    - disco do sistema em execução (usa o / e a ESP já montados)
+#   pc       - outro disco que continua nesta máquina (entrada na NVRAM deste PC)
+#   portatil - disco para outra máquina ou instalação pela ISO: não mexe na
+#              NVRAM, grava o fallback EFI/BOOT/BOOTX64.EFI e não precisa que
+#              este PC tenha iniciado em UEFI
+parse_destino() {
+	case "${1,,}" in
+	local) echo "local" ;;
+	pc | este-pc) echo "pc" ;;
+	portatil | portátil | portable) echo "portatil" ;;
+	esac
+}
+
+# Sistema em execução é uma live (raiz em overlay/tmpfs/squashfs)?
+is_live_system() {
+	case "$(findmnt -nvo FSTYPE / 2>/dev/null)" in
+	overlay | tmpfs | squashfs | aufs | iso9660 | rootfs) return 0 ;;
+	esac
+	return 1
+}
+
+# Destino padrão: disco do sistema = local; rodando da live = portatil; senão = pc
+detect_destino() {
+	local disk="$1"
+	if is_root_disk "$disk"; then
+		echo "local"
+	elif is_live_system; then
+		echo "portatil"
+	else
+		echo "pc"
+	fi
+}
+
+# Opções de montagem só leitura que não gravam nada (sem replay do journal)
+scan_opts() {
+	case "$1" in
+	ext3 | ext4) echo "ro,noload" ;;
+	xfs) echo "ro,norecovery" ;;
+	btrfs) echo "ro,subvolid=5" ;;
+	*) echo "ro" ;;
+	esac
+}
+
+# É a raiz de um sistema instalado (tem /etc e /boot)?
+is_root_dir() {
+	[[ -d "$1/etc" && -d "$1/boot" ]]
+}
+
+# Procura no disco a partição raiz do sistema alvo (/etc e /boot).
+# Reaproveita montagens existentes (o alvo pode já estar em /mnt pelo
+# instalador: montar de novo só leitura falharia) e reconhece btrfs com @.
+# Preenche ROOT_PART, ROOT_SUBVOL e ROOT_DIR_EXISTING.
+detect_target_root() {
+	local disk="$1" p ft d tmp err found sub
+	local -a hits=() dirs=()
+	local -A hit_sub=() hit_dir=()
+	ROOT_DIAG=()
+
+	while IFS= read -r p; do
+		[[ -n "$p" && "$p" != "$disk" ]] || continue
+		ft=$(detect_fs_type "$p")
+		case "$ft" in
+		"" | swap | vfat | fat12 | fat16 | fat32 | ntfs | exfat | iso9660 | crypto_luks | lvm2_member)
+			ROOT_DIAG+=("$p: ignorada (${ft:-sem sistema de arquivos})")
+			continue
+			;;
+		esac
+
+		found=""
+		sub=""
+		mapfile -t dirs < <(findmnt -nro TARGET --source "$p" 2>/dev/null)
+		for d in "${dirs[@]}"; do
+			if is_root_dir "$d"; then
+				found="$d"
+				break
+			fi
+		done
+		if [[ -n "$found" ]]; then
+			ROOT_DIAG+=("$p ($ft): já montada em $found, é a raiz")
+			hits+=("$p")
+			hit_dir[$p]="$found"
+			hit_sub[$p]=""
+			continue
+		fi
+		if ((${#dirs[@]})) && [[ "$ft" != "btrfs" ]]; then
+			ROOT_DIAG+=("$p ($ft): montada em ${dirs[*]}, sem /etc e /boot")
+			continue
+		fi
+
+		tmp=$(mktemp -d "/tmp/${APP}-scan.XXXXXX")
+		if err=$(mount -o "$(scan_opts "$ft")" "$p" "$tmp" 2>&1); then
+			if is_root_dir "$tmp"; then
+				found="raiz"
+			elif [[ "$ft" == "btrfs" ]] && is_root_dir "$tmp/@"; then
+				found="raiz"
+				sub="@"
+			fi
+			umount "$tmp" 2>/dev/null
+			if [[ -n "$found" ]]; then
+				ROOT_DIAG+=("$p ($ft): é a raiz${sub:+ (subvolume $sub)}")
+				hits+=("$p")
+				hit_dir[$p]=""
+				hit_sub[$p]="$sub"
+			else
+				ROOT_DIAG+=("$p ($ft): sem /etc e /boot")
+			fi
+		else
+			ROOT_DIAG+=("$p ($ft): falha ao montar: ${err//$'\n'/ }")
+		fi
+		rmdir "$tmp" 2>/dev/null
+	done < <(lsblk -lnpo NAME "$disk" 2>/dev/null)
+
+	if ((${#hits[@]} == 0)); then
+		die "Não foi possível identificar a partição raiz em ${disk}.\n\nDiagnóstico:\n$(printf '  %s\\n' "${ROOT_DIAG[@]}")\nA raiz é reconhecida por /etc e /boot (também em btrfs com @)."
+	fi
+	if ((${#hits[@]} > 1)); then
+		die "Mais de uma partição raiz em ${disk}: ${hits[*]}\nNão dá para decidir sozinho qual usar."
+	fi
+	ROOT_PART="${hits[0]}"
+	ROOT_SUBVOL="${hit_sub[$ROOT_PART]}"
+	ROOT_DIR_EXISTING="${hit_dir[$ROOT_PART]}"
+	return 0
+}
+
+# Monta (ou reaproveita) a raiz do alvo e, pelo fstab dele, o /boot e a ESP
+mount_target() {
+	local mp
+
+	if [[ -n "$ROOT_DIR_EXISTING" ]]; then
+		TARGET_ROOT="$ROOT_DIR_EXISTING"
+		msg "Raiz do alvo já montada em ${yellow}${TARGET_ROOT}"
+	else
+		TARGET_ROOT="/mnt/${APP}-root-$(date +'%H%M%S')"
+		msg "Montando a raiz do alvo ${ROOT_PART}${ROOT_SUBVOL:+ (subvolume $ROOT_SUBVOL)} em $TARGET_ROOT"
+		run_cmd "mkdir -p $TARGET_ROOT" || die "Falha ao criar diretório $TARGET_ROOT"
+		TARGET_ROOT_CREATED=true
+		if [[ -n "$ROOT_SUBVOL" ]]; then
+			run_cmd "mount -o subvol=$ROOT_SUBVOL $ROOT_PART $TARGET_ROOT" || die "Não foi possível montar a partição raiz $ROOT_PART!"
+		else
+			run_cmd "mount $ROOT_PART $TARGET_ROOT" || die "Não foi possível montar a partição raiz $ROOT_PART!"
+		fi
+		[[ $DRYRUN -eq 1 ]] || TARGET_MOUNTS+=("$TARGET_ROOT")
+	fi
+	TARGET_BOOTDIR="$TARGET_ROOT/boot"
+
+	# /boot e ESP separados: monta conforme o fstab do próprio alvo
+	for mp in /boot /boot/efi /efi; do
+		mount_target_fstab "$mp"
+	done
+	return 0
+}
+
+# Monta em $TARGET_ROOT o ponto MP conforme o /etc/fstab do alvo
+mount_target_fstab() {
+	local mp="$1" spec="" opts="" dev="" dest o
+	local -a keep=()
+
+	dest="${TARGET_ROOT}${mp}"
+	[[ -r "$TARGET_ROOT/etc/fstab" ]] || return 0
+	read -r spec _ opts < <(awk -v mp="$mp" '$1 !~ /^#/ && NF >= 3 && $2 == mp {print $1, $3, $4; exit}' "$TARGET_ROOT/etc/fstab")
+	[[ -n "$spec" ]] || return 0
+	mountpoint -q "$dest" 2>/dev/null && return 0
+
+	case "$spec" in
+	UUID=* | PARTUUID=* | LABEL=* | PARTLABEL=*) dev=$(findfs "$spec" 2>/dev/null) ;;
+	/dev/*) dev="$spec" ;;
+	esac
+	if [[ ! -b "$dev" ]]; then
+		log_warn "fstab do alvo: '$spec' ($mp) não encontrado; ignorado."
+		return 0
+	fi
+
+	for o in ${opts//,/ }; do
+		case "$o" in
+		defaults | auto | noauto | nofail | user | users | owner | x-* | comment=*) ;;
+		*) keep+=("$o") ;;
+		esac
+	done
+	opts=$(IFS=,; echo "${keep[*]}")
+
+	msg "Montando $mp do alvo ($dev, fstab)"
+	run_cmd "mkdir -p $dest" || true
+	run_cmd "mount ${opts:+-o $opts }$dev $dest" || die "Não foi possível montar $dev em $dest (fstab do alvo)"
+	[[ $DRYRUN -eq 1 ]] || TARGET_MOUNTS+=("$dest")
+	return 0
+}
+
+# ESP do alvo: a montada pelo fstab dele (/boot/efi, /efi ou /boot) ou a 1ª FAT do disco
+resolve_target_esp() {
+	local mp src
+
+	for mp in /boot/efi /efi /boot; do
+		mountpoint -q "${TARGET_ROOT}${mp}" 2>/dev/null || continue
+		src=$(findmnt -nvo SOURCE "${TARGET_ROOT}${mp}" 2>/dev/null)
+		[[ -b "$src" ]] && is_valid_efi_fs "$src" || continue
+		if [[ -z "$EFI_PART" || "$(readlink -f "$EFI_PART")" == "$(readlink -f "$src")" ]]; then
+			EFI_PART="$src"
+			MNT_TMP="${TARGET_ROOT}${mp}"
+			return 0
+		fi
+	done
+	[[ -n "$EFI_PART" ]] || EFI_PART=$(disk_fat_part "$DISK") || EFI_PART=""
+	return 0
+}
+
+# Monta a ESP se ainda não estiver montada (disco alternativo)
+ensure_esp_mounted() {
+	$IS_ROOT_DISK && return 0
+	mountpoint -q "$MNT_TMP" 2>/dev/null && return 0
+	$MNT_TMP_MOUNTED && return 0
+	mount_efi_part
+}
+
+# Liga /dev /proc /sys /run no alvo para o chroot
+bind_target() {
+	local d
+
+	$CHROOT_BOUND && return 0
+	for d in dev proc sys run; do
+		mountpoint -q "$TARGET_ROOT/$d" 2>/dev/null && continue
+		run_cmd "mkdir -p $TARGET_ROOT/$d" || true
+		if [[ "$d" == "proc" ]]; then
+			run_cmd "mount -t proc proc $TARGET_ROOT/proc" || return 1
+		else
+			run_cmd "mount --rbind /$d $TARGET_ROOT/$d" || return 1
+			run_cmd "mount --make-rslave $TARGET_ROOT/$d" || true
+		fi
+		[[ $DRYRUN -eq 1 ]] || TARGET_MOUNTS+=("$TARGET_ROOT/$d")
+	done
+	CHROOT_BOUND=true
+}
+
+target_has_cmd() {
+	chroot "$TARGET_ROOT" /usr/bin/env PATH="$CHROOT_PATH" sh -c "command -v $1" >/dev/null 2>&1
+}
+
+# Gera o grub.cfg e/ou o limine.conf (update-limine) do sistema
+gen_bootloader_configs() {
+	local want_grub=false want_limine=false
+
+	[[ "$BOOT_UEFI" == "grub" || "$BOOT_BIOS" == "grub" ]] && want_grub=true
+	[[ "$BOOT_UEFI" == "limine" || "$BOOT_BIOS" == "limine" ]] && want_limine=true
+	if ! $want_grub && ! $want_limine; then
+		return 0
+	fi
+
+	replicate '-'
+	if $IS_ROOT_DISK; then
+		$want_grub && gen_grub_cfg_local
+		$want_limine && gen_limine_local
+		return 0
+	fi
+
+	if ! bind_target; then
+		log_warn "Não foi possível preparar o chroot do alvo; gere as configurações de boot manualmente."
+		return 0
+	fi
+	$want_grub && gen_cfg_target grub
+	$want_limine && gen_cfg_target limine
+	return 0
+}
+
+gen_grub_cfg_local() {
+	msg "Gerando a configuração do ${yellow}GRUB${reset}..."
+	if has_cmd update-grub; then
+		run_cmd "update-grub" || log_err "Falha no update-grub."
+	else
+		run_cmd "grub-mkconfig -o /boot/grub/grub.cfg" || log_err "Falha no grub-mkconfig."
+	fi
+	return 0
+}
+
+gen_limine_local() {
+	msg "Gerando a configuração do ${yellow}Limine${reset} (update-limine)..."
+	if ! has_cmd update-limine; then
+		log_warn "update-limine não encontrado: instale o pacote $(pkg_name limine) e rode update-limine."
+		return 0
+	fi
+	if ! mountpoint -q /boot/efi; then
+		log_warn "O update-limine grava em /boot/efi/limine, mas a ESP não está montada em /boot/efi; limine.conf não gerado."
+		return 0
+	fi
+	run_cmd "update-limine" || log_err "Falha no update-limine."
+	return 0
+}
+
+# Gera a configuração dentro do sistema alvo (chroot)
+gen_cfg_target() {
+	local bl="$1" cmd
+
+	case "$bl" in
+	grub)
+		msg "Gerando a configuração do ${yellow}GRUB${reset} no sistema alvo (chroot)..."
+		cmd="grub-mkconfig -o /boot/grub/grub.cfg"
+		if [[ $DRYRUN -ne 1 ]]; then
+			if ! target_has_cmd grub-mkconfig; then
+				log_warn "grub-mkconfig não existe no sistema alvo: instale o grub nele e gere o grub.cfg."
+				return 0
+			fi
+			target_has_cmd update-grub && cmd="update-grub"
+		fi
+		;;
+	limine)
+		msg "Gerando a configuração do ${yellow}Limine${reset} no sistema alvo (chroot, update-limine)..."
+		cmd="update-limine"
+		# o update-limine grava em /boot/efi/limine: a ESP precisa estar lá no alvo
+		if ! mountpoint -q "$TARGET_ROOT/boot/efi" 2>/dev/null; then
+			if mountpoint -q "$MNT_TMP" 2>/dev/null || [[ $DRYRUN -eq 1 ]]; then
+				run_cmd "mkdir -p $TARGET_ROOT/boot/efi" || true
+				run_cmd "mount --bind $MNT_TMP $TARGET_ROOT/boot/efi" || {
+					log_warn "Não foi possível ligar a ESP em /boot/efi do alvo; limine.conf não gerado."
+					return 0
+				}
+				[[ $DRYRUN -eq 1 ]] || TARGET_MOUNTS+=("$TARGET_ROOT/boot/efi")
+			else
+				log_warn "A ESP não está montada: limine.conf não gerado."
+				return 0
+			fi
+		fi
+		if [[ $DRYRUN -ne 1 ]] && ! target_has_cmd update-limine; then
+			log_warn "update-limine não existe no sistema alvo: instale o pacote voidbr-limine-config nele e rode update-limine."
+			return 0
+		fi
+		;;
+	esac
+	run_cmd "chroot $TARGET_ROOT /usr/bin/env PATH=$CHROOT_PATH $cmd" || log_err "Falha ao gerar a configuração ($cmd) no alvo."
+	return 0
+}
+
+# Portátil: grava também o fallback EFI/BOOT/BOOTX64.EFI (o firmware de
+# qualquer máquina acha sem entrada na NVRAM) e não mexe na NVRAM deste PC
+install_grub_uefi_portable() {
+	replicate '-'
+	msg "Instalando o ${yellow}GRUB${reset} UEFI portátil em $EFI_PART..."
+	run_cmd "grub-install --target=x86_64-efi --efi-directory=$MNT_TMP --boot-directory=$TARGET_BOOTDIR --bootloader-id=$NICK --no-nvram" ||
+		die "Falha na instalação do GRUB UEFI!"
+	run_cmd "grub-install --target=x86_64-efi --efi-directory=$MNT_TMP --boot-directory=$TARGET_BOOTDIR --removable" ||
+		die "Falha na instalação do GRUB UEFI (fallback EFI/BOOT)!"
+	log_ok "GRUB UEFI instalado: EFI/$NICK/grubx64.efi e EFI/BOOT/BOOTX64.EFI (NVRAM não alterada)."
+}
+
+install_limine_uefi_portable() {
+	local d
+
+	replicate '-'
+	msg "Instalando o ${yellow}Limine${reset} UEFI portátil em $EFI_PART..."
+	[[ -f "$LIMINE_EFI_SRC" ]] || die "Não achei ${LIMINE_EFI_SRC}. Instale o pacote $(pkg_name limine)."
+	for d in "EFI/$NICK" "EFI/BOOT"; do
+		run_cmd "mkdir -p $MNT_TMP/$d" || die "Falha ao criar diretório $MNT_TMP/$d"
+		run_cmd "cp -f $LIMINE_EFI_SRC $MNT_TMP/$d/BOOTX64.EFI" || die "Falha ao copiar ${LIMINE_EFI_SRC} para $MNT_TMP/$d"
+	done
+	log_ok "Limine UEFI instalado: EFI/$NICK/BOOTX64.EFI e EFI/BOOT/BOOTX64.EFI (NVRAM não alterada)."
+}
+
 confirm_parts() {
 	local msgread
 	replicate
 	msg "Partições detectadas/informadas:"
 	msg "${cyan}DISCO       ==> ${yellow}${DISK:-<não detectado>}  ${azul}[$(get_disk_info $DISK)]"
+	msg "${cyan}DESTINO     ==> ${yellow}${DESTINO}"
 	if $IS_ROOT_PART_USER; then
 		msg "${cyan}ROOT_PART   ==> ${yellow}${ROOT_PART:-<não detectada>} ${black}(informada pelo usuário)"
 	else
-		msg "${cyan}ROOT_PART   ==> ${yellow}${ROOT_PART:-<não detectada>} ${black}(auto detectada)"
+		msg "${cyan}ROOT_PART   ==> ${yellow}${ROOT_PART:-<não detectada>} ${black}(auto detectada${ROOT_SUBVOL:+, subvolume $ROOT_SUBVOL}${TARGET_ROOT:+, em $TARGET_ROOT})"
 	fi
 	local lbl_efi="EFI_PART"
 	[[ "$MODE" == "bios" ]] && lbl_efi="FAT_PART"
@@ -649,8 +999,15 @@ confirm_parts() {
 	detect_current "$DISK"
 	[[ "$MODE" == "uefi" ]] && msg "${cyan}BOOT UEFI   ==> ${yellow}${BOOT_UEFI} ${black}(atual: ${CUR_UEFI})"
 	msg "${cyan}BOOT BIOS   ==> ${yellow}${BOOT_BIOS} ${black}(atual: ${CUR_BIOS})"
-	[[ "$MODE" == "uefi" && "$BOOT_UEFI" != "nenhum" ]] && msg "${cyan}CHANGE-GUID ==> ${yellow}${CHANGE_GUID:-<não informado>}"
+	[[ "$MODE" == "uefi" && "$BOOT_UEFI" != "nenhum" && "$DESTINO" != "portatil" ]] && msg "${cyan}CHANGE-GUID ==> ${yellow}${CHANGE_GUID:-<não informado>}"
+	[[ "$DESTINO" == "portatil" && "$MODE" == "uefi" && "$BOOT_UEFI" != "nenhum" ]] && msg "${cyan}NVRAM       ==> ${yellow}não alterada ${black}(portátil: fallback EFI/BOOT/BOOTX64.EFI)"
 	replicate
+
+	# Dry-run não grava nada: não precisa confirmar
+	if [[ $DRYRUN -eq 1 ]]; then
+		msg "Dry-run: nenhum comando abaixo será executado."
+		return 0
+	fi
 
 	if $USE_DIALOG; then
 		dialog_confirm
@@ -689,7 +1046,7 @@ check_grub_install() {
 
 		# FS válidos para UEFI/GRUB
 		if [[ "$fstype" =~ ^(vfat|fat|fat32|ext2)$ ]]; then
-      if ! $IS_ROOT_DISK; then
+      if ! $IS_ROOT_DISK && ! mountpoint -q "$MNT_TMP" 2>/dev/null; then
       	local tmp=$(mktemp -d)
         mount "$efi_part" "$tmp" 2>/dev/null
 				local grub_file=$(find "$tmp/EFI" -maxdepth 2 -type f -iname "grub*.efi" 2>/dev/null | head -n1)
@@ -1003,7 +1360,7 @@ check_requirements() {
 	fi
 
 	# efibootmgr grava a entrada na NVRAM (só quando há parte UEFI)
-	if [[ "$MODE" == "uefi" && "$BOOT_UEFI" != "nenhum" ]] && ! has_cmd efibootmgr; then
+	if [[ "$MODE" == "uefi" && "$BOOT_UEFI" != "nenhum" && "$DESTINO" != "portatil" ]] && ! has_cmd efibootmgr; then
 		offer_install "$(pkg_name efibootmgr)" "  - o comando efibootmgr\n" || true
 		has_cmd efibootmgr || die "Não encontrado: o comando efibootmgr. Instale o pacote efibootmgr e rode de novo."
 	fi
@@ -1035,13 +1392,26 @@ bios_skip() {
 }
 
 get_pttype() {
-	lsblk -dno PTTYPE "$1" 2>/dev/null | tr -d '[:space:]'
+	local t
+	t=$(lsblk -dno PTTYPE "$1" 2>/dev/null | tr -d '[:space:]')
+	# sem udev (live/chroot) o lsblk vem vazio: lê direto do disco
+	[[ -z "$t" ]] && t=$(blkid -p -o value -s PTTYPE "$1" 2>/dev/null)
+	echo "$t"
 }
 
 # Partição "BIOS boot" (ef02) do disco, necessária em GPT para GRUB e Limine
 find_bios_boot_part() {
-	lsblk -lnp -o NAME,PARTTYPE "$1" 2>/dev/null |
-		awk -v g="$BIOS_BOOT_GUID" 'tolower($2)==g {print $1; exit}'
+	local p t
+	# uma coluna por vez: PARTTYPE vazio (sem udev) não desalinha a leitura
+	for p in $(lsblk -lnp -o NAME,TYPE "$1" 2>/dev/null | awk '$2=="part"{print $1}'); do
+		t=$(lsblk -dno PARTTYPE "$p" 2>/dev/null | tr -d '[:space:]')
+		[[ -z "$t" ]] && t=$(blkid -p -o value -s PART_ENTRY_TYPE "$p" 2>/dev/null)
+		if [[ "${t,,}" == "$BIOS_BOOT_GUID" ]]; then
+			echo "$p"
+			return 0
+		fi
+	done
+	return 0
 }
 
 # Confere a tabela de partições para BIOS; em GPT devolve a partição BIOS boot
@@ -1271,36 +1641,6 @@ confirm_bios_write() {
 	fi
 }
 
-# Monta a raiz do disco alternativo e devolve o /boot dela em BIOS_BOOTDIR
-mount_root_part() {
-	[[ -b "$ROOT_PART" ]] || die "Partição raiz inválida: '${ROOT_PART}'"
-
-	MNT_ROOT="/mnt/${APP}-root-$(date +'%H%M%S')"
-	msg "Montando a partição raiz ${ROOT_PART} em $MNT_ROOT"
-	run_cmd "mkdir -p $MNT_ROOT" || die "Falha ao criar diretório $MNT_ROOT"
-	run_cmd "mount ${ROOT_PART} $MNT_ROOT" || die "Não foi possível montar a partição raiz!"
-
-	# btrfs com subvolume @ (padrão do VoidBR) ou raiz comum
-	if [[ -d "$MNT_ROOT/@/boot" ]]; then
-		BIOS_BOOTDIR="$MNT_ROOT/@/boot"
-	elif [[ -d "$MNT_ROOT/boot" ]]; then
-		BIOS_BOOTDIR="$MNT_ROOT/boot"
-	else
-		die "Não achei o /boot em ${ROOT_PART} (procurei /boot e /@/boot)"
-	fi
-}
-
-umount_root_part() {
-	[[ -n "$MNT_ROOT" ]] || return 0
-	msg "Desmontando a partição raiz..."
-	if run_cmd "umount $MNT_ROOT"; then
-		run_cmd "rmdir $MNT_ROOT"
-		MNT_ROOT=""
-	else
-		log_warn "Não foi possível desmontar $MNT_ROOT; o diretório foi mantido."
-	fi
-}
-
 install_grub_bios() {
 	replicate '-'
 	msg "Instalando o ${yellow}GRUB${reset} em modo ${yellow}BIOS${reset} no disco $DISK..."
@@ -1313,20 +1653,13 @@ install_grub_bios() {
 	if $IS_ROOT_DISK; then
 		BIOS_BOOTDIR="/boot"
 	else
-		mount_root_part
+		BIOS_BOOTDIR="$TARGET_BOOTDIR"
 	fi
 
-	if ! run_cmd "grub-install --target=i386-pc --boot-directory=$BIOS_BOOTDIR --recheck $DISK"; then
-		$IS_ROOT_DISK || umount_root_part
+	if ! run_cmd "grub-install --target=i386-pc --boot-directory=$BIOS_BOOTDIR $DISK"; then
 		bios_fail "Falha na instalação do GRUB BIOS no disco $DISK!" || return 0
 	fi
 	log_ok_tab "GRUB BIOS instalado em $DISK (módulos em $BIOS_BOOTDIR/grub)"
-
-	if [[ ! -f "$BIOS_BOOTDIR/grub/grub.cfg" ]]; then
-		log_warn "Não existe $BIOS_BOOTDIR/grub/grub.cfg; gere com grub-mkconfig no sistema desse disco."
-	fi
-
-	$IS_ROOT_DISK || umount_root_part
 }
 
 install_limine_bios() {
@@ -1353,7 +1686,7 @@ install_limine_bios() {
 	done
 	if [[ -z "$dest_dir" ]]; then
 		dest_dir="$MNT_TMP/limine"
-		log_warn "limine.conf não encontrado em ${EFI_PART}; crie ${dest_dir#"$MNT_TMP"}/limine.conf antes de reiniciar."
+		msg_tab "limine.conf ainda não existe em ${EFI_PART}; será gerado pelo update-limine no fim."
 	fi
 	dest_dir="${dest_dir%/.}"
 
@@ -1575,18 +1908,41 @@ dialog_select_bootloader() {
 		"${items[@]}"
 }
 
+# Lista os destinos válidos e devolve o escolhido em stdout (status 1 = Voltar)
+dialog_select_destino() {
+	local digitado="$1" disk="$2" aviso=""
+	local -a items=()
+
+	[[ -n "$digitado" ]] && aviso="${BOLD}${RED}Destino inválido: '${digitado}'${RESET}\n\n"
+	if is_root_disk "$disk"; then
+		items+=("local" "Disco do sistema em execução")
+	else
+		items+=("pc"       "Outro disco desta máquina (entrada na NVRAM deste PC)")
+		items+=("portatil" "Disco para outra máquina / instalação pela ISO")
+	fi
+
+	dlg --stdout \
+		--default-item "$(detect_destino "$disk")" \
+		--title "DESTINO" \
+		--ok-label "Selecionar" \
+		--cancel-label "Voltar" \
+		--menu "${aviso}Para onde vai este disco?" 14 78 3 \
+		"${items[@]}"
+}
+
 # Lista os modos válidos e devolve o escolhido em stdout (status 1 = Voltar)
+#   $2 = destino (no portátil a UEFI vale mesmo sem este PC ter iniciado em UEFI)
 dialog_select_mode() {
-	local digitado="$1"
+	local digitado="$1" destino="${2:-}"
 	local aviso=""
 
 	local -a items=()
 
-	if is_efi_boot; then
+	if is_efi_boot || [[ "$destino" == "portatil" ]]; then
 		[[ -n "$digitado" ]] && aviso="${BOLD}${RED}Modo inválido: '${digitado}'${RESET}\n\n"
 		items+=("uefi/bios" "UEFI + BIOS  (NVRAM com efibootmgr e início do disco)")
 	elif [[ "$(parse_mode "$digitado")" == "uefi" ]]; then
-		aviso="${BOLD}${RED}O sistema não foi iniciado em UEFI: só o modo BIOS está disponível.${RESET}\n\n"
+		aviso="${BOLD}${RED}O sistema não foi iniciado em UEFI: só o modo BIOS está disponível\n(ou escolha o destino portatil).${RESET}\n\n"
 	elif [[ -n "$digitado" ]]; then
 		aviso="${BOLD}${RED}Modo inválido: '${digitado}'${RESET}\n\n"
 	fi
@@ -1606,6 +1962,7 @@ dialog_select_mode() {
 dialog_form() {
 	local -a vals fields
 	local disk efi nick buefi bbios guid mode modo_digitado shown_mode rc i n lbl_part tmp
+	local dest dest_digitado shown_dest prev_disk
 
 	disk="$DISK"
 	# Sem --disk: já abre com o disco do sistema, para mostrar o "(atual: …)" de cara
@@ -1615,10 +1972,26 @@ dialog_form() {
 	buefi="$BOOT_UEFI"
 	bbios="$BOOT_BIOS"
 	mode="$MODE"
+	dest="$DESTINO"
+	prev_disk="$disk"
 	$CHANGE_GUID && guid="s" || guid="n"
 
 	while true; do
+		# Destino: disco do sistema é sempre local; vazio = detecta
+		if [[ -b "$disk" ]]; then
+			if is_root_disk "$disk"; then
+				dest="local"
+			elif [[ -z "$dest" || "$dest" == "local" ]]; then
+				dest=$(detect_destino "$disk")
+			fi
+		fi
+		# Portátil não precisa deste PC em UEFI: com partição FAT, já sugere UEFI
+		if [[ "$dest" == "portatil" && "$mode" == "bios" ]] && ! $MODE_USER && disk_fat_part "$disk" >/dev/null; then
+			mode="uefi"
+			[[ "$buefi" == "nenhum" ]] && buefi="$BOOTLOADER"
+		fi
 		shown_mode="$mode"
+		shown_dest="$dest"
 		[[ -z "$buefi" ]] && buefi="$BOOTLOADER"
 
 		fields=()
@@ -1629,6 +2002,8 @@ dialog_form() {
 			lbl_part="Partição FAT"
 		fi
 		fields+=("Disco:"              $((++n)) 1 "$disk" "$n" 22 44 0)
+		fields+=("Destino:"            $((++n)) 1 "$dest" "$n" 22 10 0)
+		fields+=("" "$n" 34 "(local | pc | portatil)" "$n" 34 0 0)
 		fields+=("${lbl_part}:"        $((++n)) 1 "$efi"  "$n" 22 30 64)
 		# disco sem partição FAT: avisa ao lado do campo
 		if [[ -z "$efi" && -b "$disk" ]] && ! disk_fat_part "$disk" >/dev/null; then
@@ -1643,7 +2018,7 @@ dialog_form() {
 		fi
 		fields+=("Bootloader BIOS:"    $((++n)) 1 "$bbios" "$n" 22 10 0)
 		[[ -n "$CUR_DISK" ]] && fields+=("" "$n" 34 "(atual: ${CUR_BIOS})" "$n" 34 0 0)
-		[[ "$mode" == "uefi" ]] && fields+=("Alterar GUID (s/n):" $((++n)) 1 "$guid" "$n" 22 3 0)
+		[[ "$mode" == "uefi" && "$dest" != "portatil" ]] && fields+=("Alterar GUID (s/n):" $((++n)) 1 "$guid" "$n" 22 3 0)
 		fields+=("Modo:"               $((++n)) 1 "$(mode_label "$mode")" "$n" 22 10 0)
 
 		mapfile -t vals < <(
@@ -1666,26 +2041,47 @@ dialog_form() {
 		# (o índice avança fora do $( ), senão o i++ se perde no subshell)
 		i=0
 		disk=$(trim "${vals[i]}"); i=$((i + 1))
+		dest_digitado=$(trim "${vals[i],,}"); i=$((i + 1))
 		efi=$(trim "${vals[i]}"); i=$((i + 1))
 		if [[ "$shown_mode" == "uefi" ]]; then
 			nick=$(trim "${vals[i]}"); i=$((i + 1))
 			buefi=$(trim "${vals[i],,}"); i=$((i + 1))
 		fi
 		bbios=$(trim "${vals[i],,}"); i=$((i + 1))
-		if [[ "$shown_mode" == "uefi" ]]; then
+		if [[ "$shown_mode" == "uefi" && "$shown_dest" != "portatil" ]]; then
 			guid=$(trim "${vals[i],,}"); i=$((i + 1))
 		fi
 		modo_digitado=$(trim "${vals[i],,}")
 		mode=$(parse_mode "$modo_digitado")
 
+		# Disco trocado: o destino é detectado de novo para o disco novo
+		if [[ "$disk" != "$prev_disk" ]]; then
+			prev_disk="$disk"
+			dest=""
+			continue
+		fi
+
+		# Destino vazio, inválido ou incompatível com o disco: abre a lista e volta ao formulário
+		tmp=$(parse_destino "$dest_digitado")
+		if [[ -z "$tmp" ]] || { [[ -b "$disk" ]] && { { is_root_disk "$disk" && [[ "$tmp" != "local" ]]; } || { ! is_root_disk "$disk" && [[ "$tmp" == "local" ]]; }; }; }; then
+			dest=$(parse_destino "$(dialog_select_destino "$dest_digitado" "$disk")") || dest=""
+			[[ -z "$dest" ]] && dest="$shown_dest"
+			continue
+		fi
+		if [[ "$tmp" != "$shown_dest" ]]; then
+			dest="$tmp"
+			continue
+		fi
+
 		# Modo vazio ou digitado errado: abre a lista dos válidos e volta ao formulário
-		if [[ -z "$mode" ]] || { [[ "$mode" == "uefi" ]] && ! is_efi_boot; }; then
-			mode=$(parse_mode "$(dialog_select_mode "$modo_digitado")") || mode=""
+		if [[ -z "$mode" ]] || { [[ "$mode" == "uefi" ]] && ! is_efi_boot && [[ "$dest" != "portatil" ]]; }; then
+			mode=$(parse_mode "$(dialog_select_mode "$modo_digitado" "$dest")") || mode=""
 			[[ -z "$mode" ]] && mode="$shown_mode"
 			continue
 		fi
 		# Mudou o modo: mostra de novo com os campos desse modo
 		if [[ "$mode" != "$shown_mode" ]]; then
+			MODE_USER=true
 			# de bios para uefi/bios: a parte UEFI volta ao padrão
 			[[ "$mode" == "uefi" && "$buefi" == "nenhum" ]] && buefi="$BOOTLOADER"
 			continue
@@ -1770,14 +2166,15 @@ dialog_form() {
 	BOOT_UEFI="$buefi"
 	BOOT_BIOS="$bbios"
 	MODE="$mode"
-	[[ "$mode" == "uefi" && "$buefi" != "nenhum" && "$guid" == "s" ]] && CHANGE_GUID=true || CHANGE_GUID=false
+	DESTINO="$dest"
+	[[ "$mode" == "uefi" && "$buefi" != "nenhum" && "$dest" != "portatil" && "$guid" == "s" ]] && CHANGE_GUID=true || CHANGE_GUID=false
 	return 0
 }
 
 # Confirmação final no dialog (substitui o readconf)
 dialog_confirm() {
 	local origem_efi="auto detectada"
-	local linha_nick="" linha_guid="" linha_boot_uefi="" lbl_efi="EFI_PART"
+	local linha_nick="" linha_guid="" linha_boot_uefi="" linha_nvram="" lbl_efi="EFI_PART"
 	[[ "$MODE" == "bios" ]] && lbl_efi="FAT_PART"
 	$IS_EFI_PART_USER && origem_efi="informada pelo usuário"
 
@@ -1786,7 +2183,11 @@ dialog_confirm() {
 		linha_boot_uefi="${BOLD}${CYAN}BOOT UEFI  ${RESET} ${BOOT_UEFI}  (atual: ${CUR_UEFI:-?})\n"
 		if [[ "$BOOT_UEFI" != "nenhum" ]]; then
 			linha_nick="${BOLD}${CYAN}NICK       ${RESET} ${NICK}\n"
-			linha_guid="${BOLD}${CYAN}CHANGE-GUID${RESET} ${CHANGE_GUID}\n"
+			if [[ "$DESTINO" == "portatil" ]]; then
+				linha_nvram="${BOLD}${CYAN}NVRAM      ${RESET} não alterada (fallback EFI/BOOT/BOOTX64.EFI)\n"
+			else
+				linha_guid="${BOLD}${CYAN}CHANGE-GUID${RESET} ${CHANGE_GUID}\n"
+			fi
 		fi
 	fi
 
@@ -1794,14 +2195,16 @@ dialog_confirm() {
 		--yes-label "Continuar" --no-label "Cancelar" --defaultno \
 		--yesno "\n\
 ${BOLD}${CYAN}DISCO      ${RESET} ${DISK}  [$(get_disk_info "$DISK")]\n\
-${BOLD}${CYAN}ROOT_PART  ${RESET} ${ROOT_PART:-<não detectada>}\n\
+${BOLD}${CYAN}DESTINO    ${RESET} ${DESTINO}\n\
+${BOLD}${CYAN}ROOT_PART  ${RESET} ${ROOT_PART:-<não detectada>}${ROOT_SUBVOL:+ (subvolume $ROOT_SUBVOL)}\n\
 ${BOLD}${CYAN}${lbl_efi}   ${RESET} ${EFI_PART:-<não detectada>} (${origem_efi})\n\
 ${linha_nick}\
 ${BOLD}${CYAN}MODO       ${RESET} $(mode_label)\n\
 ${linha_boot_uefi}\
 ${BOLD}${CYAN}BOOT BIOS  ${RESET} ${BOOT_BIOS}  (atual: ${CUR_BIOS:-?})\n\
-${linha_guid}\n\
-${BOLD}${RED}Deseja continuar com esses parâmetros?${RESET}" 17 74; then
+${linha_guid}\
+${linha_nvram}\n\
+${BOLD}${RED}Deseja continuar com esses parâmetros?${RESET}" 20 78; then
 		DIALOG_UI=false
 		clear
 		msg "Continuando instalação..."
@@ -1819,6 +2222,7 @@ usage() {
 	echo -e "${cyan}     ${APP} --disk /dev/sdX --mode bios --bootloader grub${rst}"
 	echo -e "${cyan}     ${APP} --disk /dev/sdX --mode bios --bootloader limine${rst}"
 	echo -e "${cyan}     ${APP} --disk /dev/sdX --uefi-bootloader limine --bios-bootloader grub${rst}"
+	echo -e "${cyan}     ${APP} --disk /dev/sdX --destino portatil --bootloader grub --nick VoidBR${rst}"
 	echo -e "${cyan}     ${APP} --dialog${rst}"
 	echo
 	echo -e "${yellow}Opções:${reset}"
@@ -1829,6 +2233,9 @@ usage() {
 	echo -e "   ${orange}--uefi-bootloader ${yellow}<grub|limine|nenhum> ${cyan}Bootloader só da parte UEFI"
 	echo -e "   ${orange}--bios-bootloader ${yellow}<grub|limine|nenhum> ${cyan}Bootloader só da parte BIOS"
 	echo -e "   ${orange}--mode ${yellow}<uefi/bios|bios> ${cyan}Modo de boot (padrão: detecta; uefi/bios = UEFI + BIOS, bios = só BIOS)"
+	echo -e "   ${orange}--destino ${yellow}<local|pc|portatil> ${cyan}local = disco do sistema; pc = outro disco desta máquina (NVRAM);"
+	echo -e "                           ${cyan}portatil = disco para outra máquina/ISO (sem NVRAM, fallback EFI/BOOT) (padrão: detecta)"
+	echo -e "   ${orange}-n, --dry-run           ${yellow}${cyan}Só mostra os comandos, sem gravar nada"
 	echo -e "   ${orange}--change-guid           ${yellow}${cyan}Alterar GUID da partição EFI se duplicada (padrão: Não altera)"
 	echo -e "   ${orange}-y, --yes               ${yellow}${cyan}Não pede confirmação (só na linha de comando)"
 	echo -e "   ${orange}-D, --dialog            ${yellow}${cyan}Interface com dialog (padrão quando rodado sem argumentos)"
@@ -1873,8 +2280,19 @@ parse_args() {
 			[[ "$BOOTLOADER" =~ ^(grub|limine)$ ]] || die "Bootloader inválido: $2 (use grub ou limine)"
 			shift 2
 			;;
+		--destino)
+			need_arg "$1" "$2"
+			DESTINO=$(parse_destino "$2")
+			[[ -n "$DESTINO" ]] || die "Destino inválido: $2 (use local, pc ou portatil)"
+			shift 2
+			;;
+		-n | --dry-run)
+			DRYRUN=1
+			shift
+			;;
 		--uefi-bootloader)
 			need_arg "$1" "$2"
+			BOOT_UEFI_USER=true
 			BOOT_UEFI=$(parse_bootloader "$2")
 			[[ -n "$BOOT_UEFI" ]] || die "Bootloader UEFI inválido: $2 (use grub, limine ou nenhum)"
 			shift 2
@@ -1889,6 +2307,7 @@ parse_args() {
 			need_arg "$1" "$2"
 			MODE=$(parse_mode "$2")
 			[[ -n "$MODE" ]] || die "Modo inválido: $2 (use uefi/bios ou bios)"
+			MODE_USER=true
 			shift 2
 			;;
 		--change-guid)
@@ -1928,6 +2347,11 @@ main() {
 	fi
 	parse_args "$@"
 	[[ -z "$MODE" ]] && detect_mode
+	# Portátil não depende de como este PC iniciou: padrão UEFI + BIOS
+	# (sem partição FAT no disco, o resolve_no_fat reduz para só BIOS)
+	if [[ "$DESTINO" == "portatil" ]] && ! $MODE_USER; then
+		MODE="uefi"
+	fi
 	resolve_bootloaders
 	if [[ "$MODE" == "bios" ]] && ! $USE_DIALOG && { $NICK_USER || $CHANGE_GUID; }; then
 		log_warn "No modo BIOS não há entrada UEFI: --nick e --change-guid são ignorados."
@@ -1941,9 +2365,6 @@ main() {
 		dialog_form
 	fi
 
-	# Entrada na NVRAM só é possível com o sistema iniciado em UEFI
-	[[ "$MODE" == "uefi" ]] && verificar_uefi
-
 	[[ -z "$DISK" ]] && die "Disco (--disk) é obrigatório. Use -h para ajuda"
 	[[ ! -b "$DISK" ]] && die "$DISK não é um disco válido"
 
@@ -1953,6 +2374,10 @@ main() {
 
 	if is_root_disk "$DISK"; then
 		msg "Disco raiz detectado: ${yellow}${DISK}${reset}"
+		if [[ -n "$DESTINO" && "$DESTINO" != "local" ]]; then
+			log_warn "$DISK é o disco do sistema em execução: destino '$DESTINO' trocado para 'local'."
+		fi
+		DESTINO="local"
 		ROOT_PART=$(get_root_part "$DISK")
 		IS_ROOT_DISK=true
 		if ! detect_root_esp; then
@@ -1963,11 +2388,31 @@ main() {
 			# Sem partição FAT nenhuma: resolve_no_fat decide o que dá para fazer
 		fi
 	else
-		msg "Disco alternativo detectado: ${yellow}${DISK}${reset}"
-		map_dm_partitions "$DISK" || true
-		detect_parts "$DISK"
+		if [[ "$DESTINO" == "local" ]]; then
+			log_warn "$DISK não é o disco do sistema em execução: destino 'local' não se aplica."
+			DESTINO=""
+		fi
+		[[ -z "$DESTINO" ]] && DESTINO=$(detect_destino "$DISK")
+		msg "Disco alternativo detectado: ${yellow}${DISK}${reset} (destino: ${yellow}${DESTINO}${reset})"
 		IS_ROOT_DISK=false
+		map_dm_partitions "$DISK" || true
+		if [[ -n "$EFI_PART" ]] && ! is_valid_efi_fs "$EFI_PART"; then
+			die "$EFI_PART não é uma ESP válida (precisa ser FAT32)"
+		fi
+		detect_target_root "$DISK"
+		mount_target
+		resolve_target_esp
+		[[ -z "$EFI_PART" ]] && log_warn "Não foi detectada partição FAT em $DISK"
 	fi
+
+	# Portátil não precisa deste PC em UEFI: com partição FAT, instala UEFI + BIOS
+	if [[ "$DESTINO" == "portatil" && "$MODE" == "bios" && -n "$EFI_PART" ]] && ! $MODE_USER; then
+		MODE="uefi"
+		$BOOT_UEFI_USER || BOOT_UEFI="$BOOTLOADER"
+	fi
+
+	# Entrada na NVRAM só é possível com o sistema iniciado em UEFI (não vale no portátil)
+	[[ "$MODE" == "uefi" && "$DESTINO" != "portatil" ]] && verificar_uefi
 	resolve_no_fat     # <- DISCO SEM PARTIÇÃO FAT: AJUSTA O QUE DÁ PARA INSTALAR
 	check_requirements # <- PACOTES NECESSÁRIOS, ANTES DE QUALQUER ALTERAÇÃO
 	confirm_parts      # <- CONFIRMAÇÃO ANTES DE INSTALAR
@@ -1976,11 +2421,12 @@ main() {
 	if [[ "$MODE" == "bios" || "$BOOT_UEFI" == "nenhum" ]]; then
 		BIOS_SOFT=false
 		install_bios_part
+		gen_bootloader_configs
 		finish_main
 		return 0
 	fi
 
-	if $CHANGE_GUID; then
+	if $CHANGE_GUID && [[ "$DESTINO" != "portatil" ]]; then
 		IS_GUID_DUPLICADO=false
 		if ! check_duplicates "$EFI_PART"; then
 			change_efi_guid "$DISK" "$EFI_PART" 'R'
@@ -1988,16 +2434,21 @@ main() {
 		fi
 	fi
 
-	if [[ "$BOOT_UEFI" == "limine" ]]; then
-		if ! $IS_ROOT_DISK; then
-			mount_efi_part
+	if [[ "$DESTINO" == "portatil" ]]; then
+		ensure_esp_mounted
+		if [[ "$BOOT_UEFI" == "limine" ]]; then
+			install_limine_uefi_portable
+		else
+			install_grub_uefi_portable
 		fi
+	elif [[ "$BOOT_UEFI" == "limine" ]]; then
+		ensure_esp_mounted
 		create_entry_limine
 	else
 		check_grub_install "$DISK" "$EFI_PART"
 
 		if ! $IS_ROOT_DISK; then
-			mount_efi_part
+			ensure_esp_mounted
 
 			# === Criar o diretório onde o GRUB será instalado ===
 			msg "Criando diretório $MNT_TMP/EFI/$NICK para o GRUB..."
@@ -2006,7 +2457,7 @@ main() {
 			if ! $HAS_UEFI || $IS_GUID_DUPLICADO; then
 				# === Instalar o GRUB na pasta escolhida ===
 				msg "Instalando GRUB no diretório $MNT_TMP/EFI/$NICK..."
-				if ! run_cmd "grub-install --target=x86_64-efi --efi-directory=$MNT_TMP --bootloader-id=$NICK --recheck --root-directory=$MNT_TMP"; then
+				if ! run_cmd "grub-install --target=x86_64-efi --efi-directory=$MNT_TMP --boot-directory=$TARGET_BOOTDIR --bootloader-id=$NICK"; then
 					die "Falha na instalação do GRUB UEFI!"
 				fi
 				log_ok "GRUB UEFI instalado com sucesso!"
@@ -2021,11 +2472,9 @@ main() {
 			fi
 			replicate '-'
 			msg "Instalando GRUB UEFI em $MNT_TMP/EFI/$NICK..."
-			run_cmd "grub-install --target=x86_64-efi --efi-directory=$MNT_TMP --bootloader-id=$NICK --recheck" ||
+			run_cmd "grub-install --target=x86_64-efi --efi-directory=$MNT_TMP --bootloader-id=$NICK" ||
 				die "Falha na instalação do GRUB UEFI!"
 			log_ok "GRUB UEFI instalado com sucesso!"
-			[[ -f /boot/grub/grub.cfg ]] ||
-				log_warn "Não existe /boot/grub/grub.cfg; gere com: grub-mkconfig -o /boot/grub/grub.cfg"
 		else
 			# === Já tem GRUB UEFI na ESP: copia para EFI/$NICK e cria a entrada ===
 			create_entry_efibootmgr
@@ -2045,6 +2494,7 @@ main() {
 		install_bios_part
 	fi
 
+	gen_bootloader_configs
 	finish_main
 }
 
@@ -2054,9 +2504,7 @@ install_bios_part() {
 		if [[ -z "$EFI_PART" ]]; then
 			bios_fail "O Limine BIOS precisa de uma partição FAT no disco para o limine-bios.sys e o limine.conf (informe com --efi_part)" || return 0
 		fi
-		if ! $IS_ROOT_DISK && ! $MNT_TMP_MOUNTED; then
-			mount_efi_part
-		fi
+		ensure_esp_mounted
 		install_limine_bios
 	else
 		install_grub_bios
@@ -2073,6 +2521,7 @@ finish_main() {
 			# rmdir (e não rm -r): se ainda estiver montado, nunca apaga o conteúdo da ESP
 			msg "Removendo o diretório temporário de montagem..."
 			run_cmd "rmdir $MNT_TMP"
+			MNT_TMP_MOUNTED=false
 		else
 			log_warn "Não foi possível desmontar $MNT_TMP; o diretório foi mantido."
 		fi
