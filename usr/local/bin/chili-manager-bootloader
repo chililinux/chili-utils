@@ -5,7 +5,7 @@
 #  chili-manager-bootloader
 #  Created: 2025/10/02 - 01:55
 #  Altered: 2025/10/02 - 01:55
-#  Updated: qui 03 dez 2026 03:40:20 -04
+#  Updated: qui 03 dez 2026 03:44:26 -04
 #
 #  Copyright (c) 2019-2025, Vilmar Catafesta <vcatafesta@gmail.com>
 #  All rights reserved.
@@ -2010,6 +2010,9 @@ dialog_form() {
 	local disk efi nick buefi bbios guid mode modo_digitado shown_mode rc i n lbl_part tmp
 	local dest dest_digitado shown_dest prev_disk
 	local pv pv_dev pv_mp pv_txt fw cols
+	# campo onde o cursor fica ao voltar ao formulário (rótulo; @part = Partição EFI/FAT)
+	local focus="" focus_lbl
+	local -a fopt=()
 
 	disk="$DISK"
 	# Sem --disk: já abre com o disco do sistema, para mostrar o "(atual: …)" de cara
@@ -2086,7 +2089,13 @@ dialog_form() {
 		fields+=("Modo:"               $((++n)) 1 "$(mode_label "$mode")" "$n" 22 10 0)
 
 		mapfile -t vals < <(
-			dlg --stdout --title "ENTRADA DE BOOT" \
+			fopt=()
+			if [[ -n "$focus" ]]; then
+				focus_lbl="$focus"
+				[[ "$focus" == "@part" ]] && focus_lbl="${lbl_part}:"
+				fopt=(--default-item "$focus_lbl")
+			fi
+			dlg --stdout "${fopt[@]}" --title "ENTRADA DE BOOT" \
 				--ok-label "Continuar" --cancel-label "Sair" \
 				--form "\n${BOLD}${WHITE}Deixe o ${YELLOW}Disco${WHITE} vazio para escolher numa lista.\nDeixe a ${YELLOW}${lbl_part}${WHITE} vazia para escolher numa lista.${RESET}\n" $((n + 12)) "$fw" "$n" \
 				"${fields[@]}"
@@ -2126,11 +2135,14 @@ dialog_form() {
 				prev_disk="$disk"
 				dest=""
 			fi
+			focus="Destino:"
+			[[ -z "$disk" ]] && focus="Disco:"
 			continue
 		fi
 
 		if [[ ! -b "$disk" ]] || ! is_disk "$disk"; then
 			dialog_msg "Disco" "'$disk' não é um disco válido.\nUse o disco inteiro (ex: /dev/sda, /dev/nvme0n1)."
+			focus="Disco:"
 			continue
 		fi
 
@@ -2138,6 +2150,7 @@ dialog_form() {
 		if [[ "$disk" != "$prev_disk" ]]; then
 			prev_disk="$disk"
 			dest=""
+			focus="Destino:"
 			continue
 		fi
 
@@ -2146,10 +2159,12 @@ dialog_form() {
 		if [[ -z "$tmp" ]] || { [[ -b "$disk" ]] && { { is_root_disk "$disk" && [[ "$tmp" != "local" ]]; } || { ! is_root_disk "$disk" && [[ "$tmp" == "local" ]]; }; }; }; then
 			dest=$(parse_destino "$(dialog_select_destino "$dest_digitado" "$disk")") || dest=""
 			[[ -z "$dest" ]] && dest="$shown_dest"
+			focus="@part"
 			continue
 		fi
 		if [[ "$tmp" != "$shown_dest" ]]; then
 			dest="$tmp"
+			focus="@part"
 			continue
 		fi
 
@@ -2157,6 +2172,7 @@ dialog_form() {
 		if [[ -z "$mode" ]] || { [[ "$mode" == "uefi" ]] && ! is_efi_boot && [[ "$dest" != "portatil" ]]; }; then
 			mode=$(parse_mode "$(dialog_select_mode "$modo_digitado" "$dest")") || mode=""
 			[[ -z "$mode" ]] && mode="$shown_mode"
+			focus="Modo:"
 			continue
 		fi
 		# Mudou o modo: mostra de novo com os campos desse modo
@@ -2164,17 +2180,26 @@ dialog_form() {
 			MODE_USER=true
 			# de bios para uefi/bios: a parte UEFI volta ao padrão
 			[[ "$mode" == "uefi" && "$buefi" == "nenhum" ]] && buefi="$BOOTLOADER"
+			focus="Modo:"
 			continue
 		fi
 
 		if [[ -n "$efi" ]] && { [[ ! -b "$efi" ]] || ! is_valid_efi_fs "$efi"; }; then
 			dialog_msg "$lbl_part" "'$efi' não é uma partição válida (precisa ser FAT32)."
+			focus="@part"
 			continue
 		fi
 		# Partição vazia: escolhe numa lista das partições FAT do disco
 		# (sem nenhuma no disco, segue vazia e o ajuste abaixo decide o que dá para instalar)
 		if [[ -z "$efi" ]] && disk_fat_part "$disk" >/dev/null; then
 			efi=$(dialog_select_esp "$disk") || efi=""
+			if [[ -z "$efi" ]]; then
+				focus="@part"
+			elif [[ "$mode" == "uefi" ]]; then
+				focus="Nick:"
+			else
+				focus="Bootloader BIOS:"
+			fi
 			continue
 		fi
 
@@ -2183,6 +2208,7 @@ dialog_form() {
 			tmp=$(parse_bootloader "$buefi")
 			if [[ -z "$tmp" ]]; then
 				buefi=$(dialog_select_bootloader uefi "$buefi" "$BOOTLOADER" true) || buefi="$BOOTLOADER"
+				focus="Bootloader BIOS:"
 				continue
 			fi
 			buefi="$tmp"
@@ -2197,6 +2223,8 @@ dialog_form() {
 			else
 				bbios=$(dialog_select_bootloader bios "$bbios" "$BOOTLOADER" true) || bbios="$BOOTLOADER"
 			fi
+			focus="Modo:"
+			[[ "$mode" == "uefi" && "$dest" != "portatil" ]] && focus="Alterar GUID (s/n):"
 			continue
 		fi
 		bbios="$tmp"
@@ -2206,25 +2234,31 @@ dialog_form() {
 				buefi="nenhum"
 				[[ "$bbios" == "nenhum" ]] && bbios="grub"
 				dialog_msg "Sem partição EFI" "O disco ${disk} não tem partição FAT/ESP:\nnão dá para instalar a parte UEFI.\n\nBootloader UEFI trocado para 'nenhum'. Confira e continue."
+				focus="Bootloader UEFI:"
 				continue
 			fi
 			if [[ "$bbios" == "limine" ]]; then
 				bbios="grub"
 				dialog_msg "Limine BIOS" "O Limine BIOS precisa do /boot numa partição FAT,\ne o disco ${disk} não tem.\n\nBootloader BIOS trocado para 'grub'. Confira e continue."
+				focus="Bootloader BIOS:"
 				continue
 			fi
 		fi
 		if [[ "$buefi" == "nenhum" && "$bbios" == "nenhum" ]]; then
 			dialog_msg "Bootloader" "UEFI e BIOS estão como 'nenhum'.\nEscolha um bootloader para pelo menos uma das partes."
+			focus="Bootloader UEFI:"
+			[[ "$mode" == "uefi" ]] || focus="Bootloader BIOS:"
 			continue
 		fi
 
 		if [[ "$mode" == "uefi" && "$buefi" != "nenhum" && ! "$nick" =~ ^[A-Za-z0-9._-]+$ ]]; then
 			dialog_msg "Nick" "Nick inválido: '$nick'\nUse só letras, números, ponto, _ e -."
+			focus="Nick:"
 			continue
 		fi
 		if [[ "$mode" == "uefi" && ! "$guid" =~ ^[sn]$ ]]; then
 			dialog_msg "Alterar GUID" "Responda s ou n."
+			focus="Alterar GUID (s/n):"
 			continue
 		fi
 		break
