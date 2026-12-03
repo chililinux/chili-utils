@@ -4,7 +4,7 @@
 #
 #  chili-grub-hybrid-install
 #  Created: sex 31 jul 2026 23:34:40 -04
-#  Updated: qui 03 dez 2026 02:56:53 -04
+#  Updated: qui 03 dez 2026 03:03:41 -04
 #
 #  Copyright (c) 2019-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #  Copyright (c) 2019-2026, ChiliLinux Development Team <https://chililinux.com> <https://github.com/chililinux>
@@ -151,7 +151,7 @@ die() {
   local msg="$1"
 
   if [[ "$ui" == "dialog" ]] && has_command dialog; then
-    dialog --colors --title "\Z1\Zb ERRO \Zn" --msgbox "\n\Z1$msg\Zn" 0 0 || true
+    dialog --colors --cr-wrap --no-collapse --title "\Z1\Zb ERRO \Zn" --msgbox "\n\Z1$msg\Zn" 0 0 || true
     clear
   fi
   error "$msg"
@@ -163,7 +163,7 @@ notice() {
   local title="$1" msg="$2"
 
   if [[ "$ui" == "dialog" ]] && (( ! dryrun )); then
-    dialog --colors --title "\Z3\Zb $title \Zn" --msgbox "$msg" 0 0 || true
+    dialog --colors --cr-wrap --no-collapse --title "\Z3\Zb $title \Zn" --msgbox "$msg" 0 0 || true
   else
     local line
     while IFS= read -r line; do
@@ -177,6 +177,26 @@ notice() {
 # Conta caracteres visuais de uma string UTF-8, sem depender da locale
 utf8_len() {
   LC_ALL=C awk -v s="$1" 'BEGIN { n = length(s); c = gsub(/[\x80-\xBF]/, "", s); print n - c }'
+}
+
+# Tamanho do dialog ("altura largura") pelo texto: maior linha e nº de
+# linhas, limitado ao terminal. EXTRA = linhas fora do texto (cabeçalho,
+# rodapé e botões).
+dlg_size() {
+  local text="$1" extra="${2:-7}" line len w=40 h=0 cols rows
+  while IFS= read -r line; do
+    line="${line//\\Z[0-9bBnurR]/}"
+    len="$(utf8_len "$line")"
+    (( len > w )) && w="$len"
+    h=$(( h + 1 ))
+  done <<< "$text"
+  cols="$(tput cols 2>/dev/null || echo 80)"
+  rows="$(tput lines 2>/dev/null || echo 24)"
+  w=$(( w + 6 ))
+  h=$(( h + extra ))
+  (( w > cols - 2 )) && w=$(( cols - 2 ))
+  (( h > rows - 2 )) && h=$(( rows - 2 ))
+  printf '%s %s' "$h" "$w"
 }
 
 # Linha "rótulo : valor" alinhada pela largura visual do rótulo
@@ -455,9 +475,9 @@ setup_local() {
   boot_part="$src"
 
   if mountpoint -q /boot; then
-    boot_kind_label="sistema em execução (/boot montado de $src)"
+    boot_kind_label="sistema em execução, /boot montado de $src"
   else
-    boot_kind_label="sistema em execução (/boot na raiz)"
+    boot_kind_label="sistema em execução, /boot na raiz"
   fi
 
   if (( install_uefi )); then
@@ -849,13 +869,13 @@ select_device() {
 
   (( ${#menu[@]} )) || die "Nenhum disco disponível encontrado."
 
-  sel="$(dialog --colors --stdout --title "\Z6\Zb Selecionar disco \Zn" \
+  sel="$(dialog --colors --cr-wrap --no-collapse --stdout --title "\Z6\Zb Selecionar disco \Zn" \
     --menu "\n\ZbSelecione o disco de destino:\Zn" 18 76 10 "${menu[@]}")" || return 1
   device="$sel"
 }
 
 dialog_error() {
-  dialog --colors --title "\Z1\Zb ERRO \Zn" --msgbox "$1" 0 0 || true
+  dialog --colors --cr-wrap --no-collapse --title "\Z1\Zb ERRO \Zn" --msgbox "$1" 0 0 || true
 }
 
 dialog_input() {
@@ -872,7 +892,7 @@ dialog_input() {
       form_id="$bootloader_id"
     fi
 
-    result="$(dialog --colors --stdout \
+    result="$(dialog --colors --cr-wrap --no-collapse --stdout \
       --title "\Z6\Zb Instalação do GRUB BIOS + UEFI \Zn" \
       --mixedform "\ZbInforme os parâmetros:\Zn
 
@@ -932,9 +952,11 @@ confirm_install() {
 
   text="$(summary)"
   if [[ "$ui" == "dialog" ]]; then
-    dialog --colors --title "\Z3\Zb Confirmar instalação \Zn" \
+    local -a sz=()
+    read -r -a sz <<< "$(dlg_size "$text")"
+    dialog --colors --cr-wrap --no-collapse --title "\Z3\Zb Confirmar instalação \Zn" \
       --yes-label "Instalar" --no-label "Cancelar" --defaultno \
-      --yesno "\Z6\ZbConfirme a instalação:\Zn\n\n$text" 0 0 || exit 0
+      --yesno "\Z6\ZbConfirme a instalação:\Zn\n\n$text" "${sz[@]}" || exit 0
     clear
   else
     printf '\n%s%sConfirmar instalação%s\n\n%s\n\n' "$bold" "$yellow" "$reset" "$text"
@@ -1082,8 +1104,9 @@ fi
 cleanup
 
 if [[ "$ui" == "dialog" ]]; then
-  dialog --colors --title "\Z2\Zb GRUB \Zn" \
-    --msgbox "\Z2\ZbInstalação concluída com sucesso.\Zn\n\n$(summary)\n\nLog: $logfile" 0 0 || true
+  read -r -a final_sz <<< "$(dlg_size "$(summary)" 9)"
+  dialog --colors --cr-wrap --no-collapse --title "\Z2\Zb GRUB \Zn" \
+    --msgbox "\Z2\ZbInstalação concluída com sucesso.\Zn\n\n$(summary)\n\nLog: $logfile" "${final_sz[@]}" || true
   clear
 fi
 success "Instalação concluída com sucesso."
