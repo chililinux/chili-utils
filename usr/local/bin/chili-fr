@@ -4,7 +4,7 @@
 #
 #  chili-fr - Wrapper lite para o qemu
 #  Created: 2019/12/13 - 00:00
-#  Updated: qua 25 nov 2026 07:10:11 -04
+#  Updated: sex 04 dez 2026 13:27:30 -04
 #
 #  Copyright (c) 2019-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #
@@ -47,7 +47,7 @@ export PS4='${red}${0##*/}${green}[${FUNCNAME:-main}]${pink}[$LINENO]${reset} '
 
 #system
 readonly APP="${0##*/}"
-readonly VERSION='3.11.26-20261125'
+readonly VERSION='3.12.04-20261204'
 readonly APPDESC="$(gettext 'Wrapper lite para o qemu')"
 readonly -A PACKAGEDEP=(
 	['tput']='ncurses'
@@ -1418,18 +1418,99 @@ machine_load() {
 	done <"$file"
 }
 
+machine_cpu_short() {
+	# encurta o nome da CPU para a listagem:
+	# "Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz" -> "Core i5-10400"
+	local s="$1"
+	s="${s//(R)/}"
+	s="${s//(TM)/}"
+	s="${s%%@*}"
+	s="${s//[0-9][0-9]th Gen /}"
+	s="${s/Intel /}"
+	s="${s/AMD /}"
+	s="${s/ CPU/}"
+	s="${s/ Processor/}"
+	s="${s/ [0-9]-Core/}"
+	s="${s/ [0-9][0-9]-Core/}"
+	s="$(echo $s)" # junta espaços repetidos
+	printf '%s' "$s"
+}
+
+machine_chassis_name() {
+	# número ou nome do chassi -> nome (10 -> notebook)
+	local t="${1,,}" k
+	[[ -z "$t" ]] && return 0
+	if [[ "$t" =~ ^[0-9]+$ ]]; then
+		for k in "${!CHASSIS_TYPES[@]}"; do
+			[[ "${CHASSIS_TYPES[$k]}" == "$t" ]] && { printf '%s' "$k"; return 0; }
+		done
+	fi
+	printf '%s' "$t"
+}
+
 sh_list_machines() {
-	local dir f n found=false
+	local dir f i found=false
+	local -i cols=0 max
+	# no terminal, corta a descrição na largura da tela; em pipe/arquivo sai inteira
+	[[ -t 1 ]] && cols=$(tput cols 2>/dev/null || echo "${COLUMNS:-0}")
+	local -a rows
+	local -i w_name w_type w_cpu w_smp w_mem w_disk
+	local h_name h_type h_cpu h_smp h_mem h_disk h_boot h_desc
+	h_name="$(gettext 'PERFIL')"
+	h_type="$(gettext 'TIPO')"
+	h_cpu="$(gettext 'CPU')"
+	h_smp="$(gettext 'NÚCLEOS')"
+	h_mem="$(gettext 'MEMÓRIA')"
+	h_disk="$(gettext 'DISCO')"
+	h_boot="$(gettext 'BOOT')"
+	h_desc="$(gettext 'DESCRIÇÃO')"
 	for dir in "$MACHINES_USER_DIR" "$MACHINES_SYS_DIR"; do
 		[[ -d "$dir" ]] || continue
-		msg_info "${cyan}${dir}${rst}"
+		# 1ª passada: lê os perfis e mede as colunas
+		rows=()
+		w_name=${#h_name} w_type=${#h_type} w_cpu=${#h_cpu} w_smp=${#h_smp} w_mem=${#h_mem} w_disk=${#h_disk}
 		for f in "$dir"/*.conf; do
 			[[ -f "$f" ]] || continue
 			found=true
-			n="${f##*/}"
-			n="${n%.conf}"
 			machine_load "$f"
-			printf "  %s%-30s%s %s\n" "$yellow" "$n" "$rst" "${machine[desc]:-${machine[vendor]} ${machine[product]}}"
+			local n="${f##*/}" type cpu smp mem disk boot desc
+			n="${n%.conf}"
+			type="$(machine_chassis_name "${machine[chassis_type]}")"
+			if [[ -n "${machine[cpu_name]}" ]]; then
+				cpu="$(machine_cpu_short "${machine[cpu_name]}")"
+			else
+				# sem o nome real: mostra entre parênteses o modelo do QEMU (só indica
+				# a geração); "host" não diz nada da máquina original
+				cpu="${machine[cpu]%%,*}"
+				[[ -z "$cpu" || "$cpu" == host ]] && cpu='-' || cpu="($cpu)"
+			fi
+			smp="${machine[smp]:--}"
+			mem="${machine[mem]:--}"
+			disk="${machine[disk_bus]:--}"
+			[[ "${machine[uefi],,}" == true ]] && boot='UEFI' || boot='BIOS'
+			desc="${machine[desc]:-${machine[vendor]} ${machine[product]}}"
+			: "${type:=-}"
+			rows+=("$n"$'\t'"$type"$'\t'"$cpu"$'\t'"$smp"$'\t'"$mem"$'\t'"$disk"$'\t'"$boot"$'\t'"$desc")
+			((${#n} > w_name)) && w_name=${#n}
+			((${#type} > w_type)) && w_type=${#type}
+			((${#cpu} > w_cpu)) && w_cpu=${#cpu}
+			((${#smp} > w_smp)) && w_smp=${#smp}
+			((${#mem} > w_mem)) && w_mem=${#mem}
+			((${#disk} > w_disk)) && w_disk=${#disk}
+		done
+		((${#rows[@]})) || continue
+		# 2ª passada: imprime alinhado
+		msg_info "${cyan}${dir}${rst}"
+		printf "  %s%-*s  %-*s  %-*s  %*s  %*s  %-*s  %-4s  %s%s\n" "$bold" \
+			"$w_name" "$h_name" "$w_type" "$h_type" "$w_cpu" "$h_cpu" "$w_smp" "$h_smp" \
+			"$w_mem" "$h_mem" "$w_disk" "$h_disk" "$h_boot" "$h_desc" "$rst"
+		max=$((cols - (2 + w_name + 2 + w_type + 2 + w_cpu + 2 + w_smp + 2 + w_mem + 2 + w_disk + 2 + 4 + 2)))
+		for i in "${rows[@]}"; do
+			IFS=$'\t' read -r n type cpu smp mem disk boot desc <<<"$i"
+			((cols > 0 && max >= 10 && ${#desc} > max)) && desc="${desc:0:max-1}…"
+			printf "  %s%-*s%s  %-*s  %s%-*s%s  %*s  %s%*s%s  %-*s  %-4s  %s\n" \
+				"$yellow" "$w_name" "$n" "$rst" "$w_type" "$type" "$cyan" "$w_cpu" "$cpu" "$rst" \
+				"$w_smp" "$smp" "$green" "$w_mem" "$mem" "$rst" "$w_disk" "$disk" "$boot" "$desc"
 		done
 	done
 	machine=()
