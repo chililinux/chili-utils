@@ -1,0 +1,16 @@
+# bash completion para voidbr-fr                               -*- shell-script -*-
+#
+#  Created: sex 04 dez 2026 13:13:44 -04
+#  Updated: sex 04 dez 2026 13:13:44 -04
+#
+#  Copyright (c) 2026-2026, Vilmar Catafesta <vcatafesta@gmail.com>
+#
+#  voidbr-fr é um link para o chili-fr; usa o mesmo autocompletar.
+#  As opções ficam só no arquivo do chili-fr.
+
+if ! declare -F _chili_fr >/dev/null; then
+	. "${BASH_SOURCE[0]%/*}/chili-fr" 2>/dev/null || return
+fi &&
+	complete -F _chili_fr voidbr-fr
+
+# ex: filetype=sh
